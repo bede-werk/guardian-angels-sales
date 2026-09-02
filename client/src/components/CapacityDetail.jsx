@@ -55,8 +55,8 @@ function relativeAge(dateStr) {
 
 // The one-line explanation of WHERE the effective number came from - the
 // spec's own worked example ("They reported 4/month; we've received
-// 9/month. Using 9.") is the 'measured' case; the other three sources each
-// get their own equally plain-language line.
+// 9/month. Using 9.") is the 'measured' case; the other sources each get
+// their own equally plain-language line.
 function sourceExplanation(capacity) {
   const { levelSource, declared, measuredFloor, effectiveMonthly } = capacity;
   if (levelSource === 'measured') {
@@ -66,6 +66,15 @@ function sourceExplanation(capacity) {
   }
   if (levelSource === 'declared') {
     return 'Reported at pre-qual.'; // the count itself already shows on the chip line (~N/month)
+  }
+  // Rated on the capacity screen but never pre-qualified. levelSource is
+  // 'human_seed', NOT 'category_seed' - the number is the rep's own rating,
+  // and the category is never consulted once a seed exists (see capacity.js's
+  // computeCapacityPure: the seed short-circuits categorySeedLevel). Without
+  // this branch it fell through to the 'estimated from category' line below,
+  // which was a plain misattribution.
+  if (levelSource === 'human_seed') {
+    return 'Never pre-qualified - estimated from your capacity rating.';
   }
   if (levelSource === 'category_seed') {
     return 'Never pre-qualified - estimated from category.';
@@ -88,7 +97,7 @@ function capacitySummary(capacity) {
   if (qualified === false) {
     const asked = declared && declared.refersToHomecare === false && confidence === 'fresh';
     return asked
-      ? `They told us they don't refer to homecare${declared.observedAt ? ` (${relativeAge(declared.observedAt)})` : ''} We'll ask again a year on.`
+      ? `They told us they don't refer to homecare${declared.observedAt ? ` (${relativeAge(declared.observedAt)})` : ''}. We'll ask again a year on.`
       : "Rated as never referring to homecare - out of the route planner. Re-rate this place to put it back in.";
   }
   if (isOverridden) return `Manually set${override.reason ? ` - ${override.reason}` : ''}`;
