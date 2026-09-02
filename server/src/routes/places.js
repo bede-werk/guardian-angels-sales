@@ -118,6 +118,26 @@ function capacitySeedError(seed) {
   return null;
 }
 
+// The qualification answer (2026-09-02) - "does this place refer to homecare
+// at all?", the question that decides whether a place is in the route
+// planner's book. TRI-STATE, and the third state is the important one:
+// true/false are real answers, null means nobody has said either way and
+// reads as ELIGIBLE. See services/capacity.js's QUALIFICATION block.
+//
+// '' is accepted as null so a form that clears the field behaves like every
+// other nullable field in this file. A string 'true'/'false' is NOT accepted
+// - the client sends JSON booleans, and coercing strings here would make
+// 'false' (truthy) silently qualify a place that was meant to be excluded.
+function refersToHomecareError(v) {
+  if (v === undefined || v === null || v === '') return null;
+  if (typeof v !== 'boolean') return 'refers_to_homecare must be true, false, or null';
+  return null;
+}
+
+function normalizeRefersToHomecare(v) {
+  return v === undefined || v === null || v === '' ? null : v;
+}
+
 // null/'' is the "indefinite" case (or "not marked", when do_not_visit
 // itself is false) - anything else must be a real YYYY-MM-DD date.
 function doNotVisitUntilError(v) {
@@ -138,10 +158,13 @@ function doNotVisitUntilError(v) {
 // in 20260825000000, so there is nothing left to exclude.)
 // do_not_visit was previously a schema field with no write path anywhere in
 // the app (only ever read, by schedulingEngine.js's eligibility() guard) -
-// added here now because capacity-computation-spec.md §4/§11 gives it its
-// first real UI entry point: a dismissible "this place reports no winnable
-// referrals" suggestion on a zero-capacity place. Plain boolean, no
-// validation beyond the truthy coercion PATCH already does everywhere else.
+// added here because capacity-computation-spec.md §4/§11 gave it its first
+// real UI entry point. (That entry point was originally a dismissible "this
+// place reports no winnable referrals" prompt on a zero-capacity place; it
+// was removed 2026-09-02 when the retuned scale made 0 mean "refers less than
+// once a month" instead - see spec §4.2. PlaceDetail's Upcoming Visits card
+// is the write path now.) Plain boolean, no validation beyond the truthy
+// coercion PATCH already does everywhere else.
 //
 // do_not_visit_until (added 2026-08-10) is do_not_visit's own "until" date,
 // same shape/convention as places.snooze_until - the client always writes
@@ -159,7 +182,7 @@ function doNotVisitUntilError(v) {
 // config/scheduling.js's ALL_STAR_TARGET is surfaced to the client as a live
 // count (see /meta/filters below) and warned about there, deliberately NOT
 // enforced here. Bede's call: past the target it warns and lets it through.
-const EDITABLE = ['name', 'category', 'capacity_seed', 'is_all_star', 'address', 'city', 'state', 'zip', 'phone', 'notes', 'do_not_visit', 'do_not_visit_until'];
+const EDITABLE = ['name', 'category', 'capacity_seed', 'is_all_star', 'refers_to_homecare', 'address', 'city', 'state', 'zip', 'phone', 'notes', 'do_not_visit', 'do_not_visit_until'];
 
 // relationship_level_override is the manual "I know this one, trust me over
 // the math" escape hatch on the otherwise-computed relationship level (see
@@ -425,9 +448,25 @@ router.get('/', async (req, res, next) => {
         relationship_score: rel.score,
         capacity_level: cap ? cap.level : null,
         capacity_level_source: cap ? cap.levelSource : null,
+        // The COMPUTED answer (declared + seed + measured, capacity.js's own
+        // resolution ladder) - NOT `p.refers_to_homecare`, which is only the
+        // seed half of that ladder (the rating screen's `Never`). A place
+        // disqualified by a real pre-qual conversation (recorded on
+        // capacity_observations, via PlaceDetail's "Add pre-qualification")
+        // carries a null seed and would silently fail a raw-column check -
+        // this bit for real on 2026-09-02's own smoke test, caught by a
+        // browser pass before this shipped, not by the unit suite.
+        capacity_qualified: cap ? cap.qualified : null,
       };
     });
-    if (capacity) decorated = decorated.filter((p) => p.capacity_level === capacity);
+    // 'not_qualified' is a value the capacity_level scale cannot express (it
+    // is the absence of a level, not one of them), so it is matched here
+    // rather than added to filters.capacityLevels - see Places.jsx, which
+    // renders it below a separator for the same reason the all-star option
+    // sits there. Without it there is no way to audit what has been
+    // disqualified, and 77 churches could quietly leave the book unreviewed.
+    if (capacity === 'not_qualified') decorated = decorated.filter((p) => p.capacity_qualified === false);
+    else if (capacity) decorated = decorated.filter((p) => p.capacity_level === capacity && p.capacity_qualified !== false);
     decorated = sortPlaces(decorated, sort);
 
     res.json(decorated);
@@ -516,9 +555,23 @@ router.post('/rate-capacity', async (req, res, next) => {
         update.capacity_seeded_at = clearing ? null : orgToday();
       }
       if ('is_all_star' in entry) update.is_all_star = !!entry.is_all_star;
+      // The `Never` choice on the rating screen. Sent as its own key rather
+      // than inferred from a seed of 0, because `occasional` is ALSO 0 - "a
+      // few a year" and "not at all" are the same integer and only this field
+      // separates them (see migration 20260902000000).
+      //
+      // Explicitly nullable, and that is what makes re-rating work: a place
+      // previously marked `never` and now rated `average` sends
+      // refers_to_homecare: null, which clears the exclusion. Without a way
+      // to send null, a mistaken `never` would be unfixable from this screen.
+      if ('refers_to_homecare' in entry) {
+        const qErr = refersToHomecareError(entry.refers_to_homecare);
+        if (qErr) return res.status(400).json({ error: `place ${placeId}: ${qErr}` });
+        update.refers_to_homecare = normalizeRefersToHomecare(entry.refers_to_homecare);
+      }
 
       if (!Object.keys(update).length) {
-        return res.status(400).json({ error: `place ${placeId}: entry changes nothing - send seed, is_all_star, or both` });
+        return res.status(400).json({ error: `place ${placeId}: entry changes nothing - send seed, is_all_star, refers_to_homecare, or any combination` });
       }
       writes.push({ id: placeId, update });
     }
@@ -879,6 +932,8 @@ router.post('/:id/capacity-observations', async (req, res, next) => {
 
     const referralsErr = monthlyReferralsError(req.body.monthly_referrals);
     if (referralsErr) return res.status(400).json({ error: referralsErr });
+    const qualErr = refersToHomecareError(req.body.refers_to_homecare);
+    if (qualErr) return res.status(400).json({ error: qualErr });
 
     const observedAt = orgToday();
     const [row] = await knex('capacity_observations')
@@ -887,6 +942,12 @@ router.post('/:id/capacity-observations', async (req, res, next) => {
         monthly_referrals: Math.round(Number(req.body.monthly_referrals)),
         source: 'manual',
         observed_at: observedAt,
+        // The declared half of the qualification answer. Unlike the seed on
+        // `places`, THIS one ages: it only disqualifies while the observation
+        // is fresh, so a `false` recorded here lapses after
+        // CAPACITY_STALE_DAYS and the place returns to the exploration tier
+        // to be re-asked. That is the annual re-qualification.
+        refers_to_homecare: normalizeRefersToHomecare(req.body.refers_to_homecare),
         note: req.body.note || null,
       })
       .returning('id');

@@ -134,7 +134,10 @@ describe('category seed shape conversion', () => {
 describe('cross-field checks', () => {
   test('high capacity cannot start at or below medium', () => {
     assert.throws(
-      () => runCrossChecks({ 'scheduling.CAPACITY_THRESHOLDS.HIGH_MIN': 4 }),
+      // 1 is the live MEDIUM_MIN as of the 2026-09-02 retune, so this is the
+      // "at" half of "at or below" - judged against the live medium value,
+      // since this save touches only one key of the pair.
+      () => runCrossChecks({ 'scheduling.CAPACITY_THRESHOLDS.HIGH_MIN': 1 }),
       /High capacity must start above/
     );
   });

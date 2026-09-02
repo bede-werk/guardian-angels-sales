@@ -262,11 +262,14 @@ export default function PlaceDetail({ placeId, userId, onClose, onChanged, onDel
   // whatever raw string the number input held; rounded client-side for the
   // same reason the old pre-qual field used to (a non-integer silently
   // fails the server's own validation rather than producing a useful error).
-  async function addCapacityObservation(value) {
+  // `refersToHomecare` is the qualification answer (2026-09-02): pass false to
+  // record "they don't refer to homecare at all", which needs no number and
+  // forces 0. null/omitted records a rate only, leaving qualification unasked.
+  async function addCapacityObservation(value, refersToHomecare = null) {
     setSavingCapacityObservation(true);
     try {
-      const rounded = Math.max(0, Math.round(Number(value)));
-      await api.addCapacityObservation(data.id, { monthly_referrals: rounded });
+      const rounded = refersToHomecare === false ? 0 : Math.max(0, Math.round(Number(value)));
+      await api.addCapacityObservation(data.id, { monthly_referrals: rounded, refers_to_homecare: refersToHomecare });
       load();
       onChanged?.();
       return true;
@@ -779,7 +782,6 @@ export default function PlaceDetail({ placeId, userId, onClose, onChanged, onDel
                   addingObservation={addingCapacityObservation}
                   setAddingObservation={setAddingCapacityObservation}
                   onEditingOverrideChange={setCapacityOverrideEditing}
-                  onMarkDoNotVisit={() => setDoNotVisit(null)}
                   onDeleteObservation={deleteCapacityObservation}
                   deletingObservationId={deletingObservationId}
                 />

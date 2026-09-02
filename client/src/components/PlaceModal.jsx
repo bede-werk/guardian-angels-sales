@@ -51,7 +51,7 @@ export default function PlaceModal({ place, categories = [], onClose, onSaved, o
     // referrals/month number on save. '' means unrated, which is a real
     // answer - the place falls back to the category guess - and is the
     // default for a new place rather than assuming the lowest rating.
-    capacity_rating: capacityRatingKey(place?.capacity_seed, seedChoices) || '',
+    capacity_rating: capacityRatingKey(place?.capacity_seed, seedChoices, place?.refers_to_homecare) || '',
     is_all_star: !!place?.is_all_star,
     address: place?.address || '',
     city: place?.city || '',
@@ -86,7 +86,18 @@ export default function PlaceModal({ place, categories = [], onClose, onSaved, o
   // can't leave a stale number sitting in the form.
   function toPayload(extra = {}) {
     const { capacity_rating, ...rest } = form;
-    return { ...rest, capacity_seed: capacity_rating ? seedChoices[capacity_rating] : null, ...extra };
+    // The rating is one choice that writes TWO columns, and they always move
+    // together. `never` is not a rate - it has no entry in seedChoices - so it
+    // carries the `occasional` number (the place really does send ~0/month)
+    // and sets refers_to_homecare false; every other choice clears that flag
+    // back to null, which is what makes a mistaken `never` fixable here.
+    const isNever = capacity_rating === 'never';
+    return {
+      ...rest,
+      capacity_seed: capacity_rating ? (isNever ? seedChoices.occasional ?? 0 : seedChoices[capacity_rating]) : null,
+      refers_to_homecare: isNever ? false : null,
+      ...extra,
+    };
   }
 
   // One save attempt against the API. Returns 'ok' or 'failed' ('error' is

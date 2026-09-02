@@ -251,13 +251,24 @@ label.field { display: block; font-size: 12px; color: var(--muted); margin-botto
    OutcomeChip) for which component renders which class below. */
 .badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-family: var(--font-sans); font-size: 11px; font-weight: 700; white-space: nowrap; }
 /* The rep's own capacity rating - CapacityRatingChip, shown only where the
-   rating itself is the subject (the rating screen, the place form). Four
+   rating itself is the subject (the rating screen, the place form). Three
    steps down the same blue->grey ramp the old tier badges used, since it's
-   the same judgment this replaced. Read-only lists show .cap-* instead. */
+   the same judgment this replaced. Read-only lists show .cap-* instead.
+   Renamed from major/strong/steady/occasional 2026-09-02. */
 .badge.rate-major { background: var(--blue-tint-1); color: var(--blue-dark); }
-.badge.rate-strong { background: var(--teal-tint-1); color: var(--teal-dark); }
-.badge.rate-steady { background: var(--grey-tint-1); color: var(--grey-dark); }
+.badge.rate-average { background: var(--teal-tint-1); color: var(--teal-dark); }
 .badge.rate-occasional { background: var(--grey-tint-1); color: var(--muted); }
+/* `never` is deliberately NOT the last step of that ramp. It is not the
+   bottom of the capacity scale - it is off the scale entirely, the one rating
+   that takes a place out of the route planner - so it gets the struck-through
+   treatment rather than a paler grey that would read as "slightly less than
+   occasional." */
+.badge.rate-never {
+  background: var(--grey-tint-2);
+  color: var(--muted);
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+}
 /* All-star (places.is_all_star) - mauve, the app's "pay attention" colour.
    Distinct from the cap-* family on purpose: it is not a capacity level, it
    is the flag that overrides one. */

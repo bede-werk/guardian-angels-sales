@@ -244,6 +244,13 @@ export default function VisitLogModal({ visit, placeId, placeName, initialPerson
   // row server-side, never overwriting a place column.
   const [place, setPlace] = useState(null);
   const [avgReferrals, setAvgReferrals] = useState('');
+  // The qualification half of pre-qualification (2026-09-02): '' unanswered,
+  // 'yes' they refer to homecare, 'no' they do not. Held as a string rather
+  // than a tri-state boolean because it is bound to two radio inputs;
+  // converted to a real JSON boolean on save, since the server refuses a
+  // string here on purpose (a string 'false' is truthy and would silently
+  // qualify a place meant to be excluded).
+  const [refersToHomecare, setRefersToHomecare] = useState('');
 
   // The notice lives at the bottom of the form now, right above Save - but
   // this form routinely scrolls past a full screen (encounters, commitments,
@@ -546,6 +553,11 @@ export default function VisitLogModal({ visit, placeId, placeName, initialPerson
       // DB integer column) rather than erroring, so an un-rounded "12.5"
       // would otherwise look saved but quietly never land.
       if (needsPreQual && avgReferrals !== '') payload.capacity_monthly_referrals = Math.max(0, Math.round(Number(avgReferrals)));
+      // Sent independently of the number, because "they don't refer to
+      // homecare" is a complete answer with no number attached - and the most
+      // valuable pre-qual outcome there is, since it takes the place out of
+      // the rotation. The server writes an observation on either signal.
+      if (needsPreQual && refersToHomecare !== '') payload.capacity_refers_to_homecare = refersToHomecare === 'yes';
       if (conflicts.length > 0) payload.force = true; // "Save anyway" - re-submit past the warnings already shown
       let saved;
       if (isEditing) {
@@ -875,23 +887,61 @@ export default function VisitLogModal({ visit, placeId, placeName, initialPerson
               </div>
               {needsPreQual && (
                 <div>
-                  {/* Stale is a refresh of a real prior answer, not a first
-                      ask - phrased accordingly (spec §11). 'unknown' (never
-                      pre-qualified) keeps the original first-ask wording. */}
-                  <label className="field" htmlFor={`${uid}-avg-referrals`}>
-                    {place.capacity.confidence === 'stale' && place.capacity.declared
-                      ? `Last time we heard ~${place.capacity.declared.value}/month. Still about right?`
-                      : 'Avg. referrals/month discovered at pre-qual'}
-                  </label>
-                  <input
-                    id={`${uid}-avg-referrals`}
-                    type="number"
-                    min="0"
-                    step="1"
-                    placeholder="Optional"
-                    value={avgReferrals}
-                    onChange={(e) => setAvgReferrals(e.target.value)}
-                  />
+                  {/* TWO QUESTIONS, ASKED IN ORDER (2026-09-02). The
+                      qualification question comes first because it gates the
+                      other one: "how many a month" is meaningless until you
+                      know they refer at all, and inferring "never" from a
+                      typed 0 is exactly the collapse the separate field
+                      exists to prevent - a firm sending four cases a YEAR
+                      also types 0. */}
+                  <label className="field">Do they refer to homecare?</label>
+                  <div className="tag-list" style={{ marginBottom: 8 }}>
+                    <Button
+                      size="small"
+                      variant={refersToHomecare === 'yes' ? 'primary' : 'secondary'}
+                      title="They refer to homecare. Tell us roughly how often below."
+                      onClick={() => setRefersToHomecare(refersToHomecare === 'yes' ? '' : 'yes')}
+                    >
+                      Yes
+                    </Button>
+                    <Button
+                      size="small"
+                      variant={refersToHomecare === 'no' ? 'primary' : 'secondary'}
+                      title="They do not refer to homecare at all. The route planner will stop proposing this place; you can still plan a visit here by hand."
+                      onClick={() => setRefersToHomecare(refersToHomecare === 'no' ? '' : 'no')}
+                    >
+                      No
+                    </Button>
+                  </div>
+                  {refersToHomecare === 'no' ? (
+                    <p className="tiny muted" style={{ margin: 0 }}>
+                      This takes {place.name || 'the place'} out of the route planner. You can still plan a visit here by hand,
+                      and we&rsquo;ll ask again in a year.
+                    </p>
+                  ) : (
+                    <>
+                      {/* Stale is a refresh of a real prior answer, not a first
+                          ask - phrased accordingly (spec §11). 'unknown' (never
+                          pre-qualified) keeps the original first-ask wording. */}
+                      <label className="field" htmlFor={`${uid}-avg-referrals`}>
+                        {place.capacity.confidence === 'stale' && place.capacity.declared
+                          ? `Last time we heard ~${place.capacity.declared.value}/month. Still about right?`
+                          : 'Avg. referrals/month discovered at pre-qual'}
+                      </label>
+                      <input
+                        id={`${uid}-avg-referrals`}
+                        type="number"
+                        min="0"
+                        step="1"
+                        placeholder="Optional"
+                        value={avgReferrals}
+                        onChange={(e) => setAvgReferrals(e.target.value)}
+                      />
+                      <p className="tiny muted" style={{ margin: '4px 0 0' }}>
+                        Enter 0 if they refer less than once a month.
+                      </p>
+                    </>
+                  )}
                 </div>
               )}
             </div>

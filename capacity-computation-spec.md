@@ -56,20 +56,60 @@ Single scale, all categories. No per-category thresholds.
 ```js
 // server/src/config/scheduling.js
 CAPACITY_THRESHOLDS: {
-  MEDIUM_MIN: 6,   // 0–5  => low
-  HIGH_MIN:   16,  // 6–15 => medium,  16+ => high
+  MEDIUM_MIN: 1,   // 0   => low
+  HIGH_MIN:   4,   // 1-3 => medium,  4+ => high
 },
 ```
 
-- low: 0–5 per month
-- medium: 6–15 per month
-- high: 16+ per month
+- low: less than one per month (stored as 0)
+- medium: 1-3 per month
+- high: 4+ per month
 
-Zero is a real answer, not a null. A place that answers "0 - everything goes to our in-house service" is genuinely low. Do not auto-set `do_not_visit`. Surface a dismissible suggestion on PlaceDetail ("This place reports no winnable referrals. Mark as do-not-visit?") and leave the decision to the human. A 0 today is a 0 under this DON.
+**Retuned 2026-09-02 (was 4/11, and 6/16 as originally specced).** Wrong twice in the same direction. Bede's own read: "I largely overestimated the amount of referrals that would put a place into the high category." Against the real book, nothing in homecare at this agency's size ever reaches 11/month - the top row of `CADENCE_DAYS` was unreachable by construction, so the most visit-hungry cadence the app has applied to nobody.
 
-`do_not_visit` gained its own `do_not_visit_until` date 2026-08-10, alongside a proper "Do not visit until…" panel on PlaceDetail's Upcoming Visits card (presets + an indefinite option), not just this one-click suggestion - see HANDOFF.md §19A for the full design.
+The scale now reads as three decisions rather than three numbers:
+
+| Answer | Level | What it means for the planner |
+|---|---|---|
+| 4+ / month | high | Target hard, build the relationship fast |
+| 1-3 / month | medium | Keep visiting, do not over-invest |
+| < 1 / month | low | Refers genuinely but rarely - elder law, churches, funeral homes |
+| Does not refer | *(not a level)* | Out of the route planner entirely |
+
+### 4.1 Qualification is a separate question (2026-09-02)
+
+**Zero used to mean two different things, and this is the change that separates them.**
+
+`monthly_referrals` is an integer and the pre-qual form rounds to one, so "less than once a month" has no representation except `0` - the same answer a place gives when it never refers to homecare at all. On the old 0-15 scale that collision was tolerable because `low` was a wide band. Under the retuned thresholds `low` **is** zero, so reading "never" off a `0` would have disqualified the entire bottom tier - roughly 221 of 268 places, and precisely the ones the narrowing strategy means to keep.
+
+So the qualification answer gets its own field, on both rungs of the resolution ladder (migration `20260902000000`):
+
+- `capacity_observations.refers_to_homecare` - somebody asked, they answered
+- `places.refers_to_homecare` - the rep's own `Never` rating
+
+Three states. **`null` means nobody has said either way and must resolve to ELIGIBLE** - an unasked place has to stay in the planner, or the EXPLORATION tier could never surface it to be asked in the first place.
+
+A **declared** answer ages: it disqualifies only while `confidence === 'fresh'`, so it lapses after `CAPACITY_STALE_DAYS` and the place returns to EXPLORATION to be re-asked. That is the annual re-qualification, and it falls out of the existing staleness clock with no new mechanism. It has to work this way round - a stale `false` that kept excluding would keep the place out of the planner, so it would never be visited, so it could never be re-asked, and one conversation in 2026 would bury a place permanently.
+
+A **rated** `Never` has no such clock and stays excluded indefinitely. Deliberately asymmetric: the point of the rating is to drop 77 churches out of the rotation without visiting all 77 to confirm what you already believe. The mitigation is visibility, not expiry - the place keeps `confidence: 'unknown'`, so it stays in the needs-pre-qualification queue and remains answerable rather than silently vanishing.
+
+Our own referral history beats either. If they have sent us business, they refer, and no answer to the contrary survives that - the same measurement asymmetry as §3, applied to qualification.
+
+**Exclusion is generator-only.** It lives in `schedulingEngine.js`'s `eligibility()`, which is reached from `scheduleGenerator`'s day builder and `scheduleDraft`'s two candidate-selection paths and nowhere else. A disqualified place stops being *proposed* while staying fully available to manual planning, to "Log a visit", and to the Places directory - "out of the rotation, still available for a marketing stop." A due commitment bypasses it, same as the hard floor: somebody explicitly asked us back, and a standing promise outranks a judgment about referral volume. Only `do_not_visit` and `already_planned_today` are absolute.
+
+### 4.2 The zero-capacity do-not-visit suggestion is REMOVED
+
+This spec used to say: *"Zero is a real answer... Surface a dismissible suggestion on PlaceDetail ('This place reports no winnable referrals. Mark as do-not-visit?') and leave the decision to the human."*
+
+That shipped, and it inverted under the retune. `effectiveMonthly === 0` is now the **low tier** - the elder law firm sending four cases a year - so the prompt had become an offer to delete the long tail one place at a time. It was removed from `CapacityDetail.jsx` on 2026-09-02. The question it was reaching for is now asked directly at pre-qualification, and the answer is reversible, generator-scoped, and re-asks itself after a year.
+
+`do_not_visit` remains what it always was: the rep's own absolute veto, unrelated to capacity. It gained `do_not_visit_until` on 2026-08-10 - see HANDOFF.md §19A.
+
+### 4.3 No hysteresis
 
 No hysteresis on bucket boundaries. Oscillation risk is near zero because the number only ratchets up between annual re-asks. Do not add a stabilisation mechanism.
+
+One caveat the retune introduced: `MEDIUM_MIN` and `HIGH_MIN` now sit 3 apart on a 0-5 scale, so the old "keep every rating value at least 2 away from a threshold" rule is dead - there is no room for it. A one-digit threshold nudge from the Settings page **can** now re-level a whole tier of the book. Accepted cost of a scale that matches reality; the rating screen prints which bucket each choice lands in, computed live, so the coupling stays visible rather than silent.
 
 ## 5. Schema
 
@@ -94,9 +134,15 @@ CREATE INDEX idx_capacity_obs_place_observed ON capacity_observations(place_id, 
 
 `person_id` matters: it lets the UI say "verified by Sharon, who no longer works here."
 
+**Added 2026-09-02** (migration `20260902000000`): `refers_to_homecare BOOLEAN` - nullable, not backfilled. See §4.1. An observation recorded before the question existed genuinely did not answer it, and `false` would be an invention.
+
 Backfill: for every place with a non-null `capacity_monthly_referrals`, insert one row with `source = 'import'` and `observed_at` = the place's best-known verification date. If no such date exists, use the place's `created_at` - this will correctly read as stale immediately, which is the honest answer.
 
 ### Migration B - `places` columns
+
+**Added 2026-09-02** (migration `20260902000000`): `refers_to_homecare BOOLEAN` - nullable, no default. `false` is the `Never` rating; `null` is "unrated on this question," which is every place at the time it shipped. Deliberately not backfilled from the category keyword table: a keyword must never get to disqualify a place on its own.
+
+Migration `20260902010000` re-spaced `capacity_seed` onto the new scale in the same batch - see that file for the old->new table and why remapping by rating *meaning* rather than by number was load-bearing (moving the thresholds alone would have produced 118 "high capacity" places out of 268).
 
 ```sql
 ALTER TABLE places ADD COLUMN capacity_override_level  TEXT;    -- 'high'|'medium'|'low', nullable
@@ -187,6 +233,10 @@ CATEGORY_CAPACITY_SEED: {
 These are guesses and the app exists to replace them. Their only job is to order the opening weeks of the sweep.
 
 > **2026-08-07 note:** built against the real keyword table `places.capacity_level` was already seeded from (migration `20260712000000`, tuned against this app's actual category strings), not the illustrative categories above - see the spec's own instruction to "reuse whatever the app already seeds from."
+
+> **2026-09-02 note:** retuned again, alongside the threshold/rating rescale in §4. Checked against what this book's categories have actually produced (46 of 75 lifetime referrals came from 3 Community Partners places; every hospital, rehab, PT, and senior-living place combined produced 6). Hospitals, Physical Therapy, and Assisted/Senior Living moved `high` -> `medium`. Rehab and Senior Advisors stay `high` - Bede's explicit call, kept despite the same thin evidence, so record it as a real decision rather than an oversight the next pass "corrects" back to what the data alone argues for.
+>
+> Inert for every place already on file - all 268 carry an explicit `capacity_seed`, which supersedes this table outright (§6.4's resolution order). Only governs a place that is both never-rated and has no measured floor: new inventory from here forward, not the existing book.
 
 ### 6.6 confidence - replaces the `capacity_status` latch
 
@@ -322,15 +372,22 @@ competitor" doesn't change pipe size - it changes what you say in the room.
 - When the measured floor won: "They reported 4/month; we've received 9/month. Using 9."
 - Confidence badge; when stale: "Capacity last confirmed 14 months ago by Sharon Klein - worth asking again."
 - Override control, showing computed vs. override side by side when they diverge
-- Observation history (the `capacity_observations` rows) - this is where a partner's pipe visibly growing over three years becomes legible
-- Dismissible do-not-visit suggestion when `effectiveMonthly === 0`
+- Observation history (the `capacity_observations` rows) - this is where a partner's pipe visibly growing over three years becomes legible. A disqualifying row reads "Doesn't refer to homecare", not "0/month"
+- ~~Dismissible do-not-visit suggestion when `effectiveMonthly === 0`~~ **Removed 2026-09-02 - see §4.2**
+- When the place is disqualified, that leads the summary line and REPLACES the capacity chip (`Not qualified`, not `Low`). Rendering it as "Low" would file it beside the 221 other low-capacity places and hide the one fact that distinguishes it
 
 ### VisitLogModal
 
 - Show the pre-qual section whenever `confidence !== 'fresh'` (currently gated on `capacity_status === 'estimated'`, which never re-opens)
+- **Ask the qualification question first** (2026-09-02): "Do they refer to homecare?" Yes/No. It gates the rate question - "how many a month" is meaningless until you know they refer at all. Answering No hides the number field entirely and says plainly what happens: the place leaves the route planner, can still be visited by hand, and gets asked again in a year.
 - When stale, phrase it as a refresh, not a first ask: "Last time we heard ~6/month. Still about right?"
+- The rate field carries "Enter 0 if they refer less than once a month" - without it, a rep with an elder law firm on the other side of the desk has no way to know that 0 is the *right* answer rather than a disqualifying one
 - Answers append a `capacity_observations` row; they never overwrite a column
 - Record which contact answered (`person_id`)
+
+A disqualifying answer is captured **with no number attached**. `maybeCapturePreQualification` originally returned early unless a rate was present, which meant the single most valuable pre-qual outcome could not be recorded from a visit at all. "Yes, they refer" with no number is still not written: it would set `confidence` to `fresh` and pull the place out of EXPLORATION for a year on the strength of an answer that taught us nothing about the rate.
+
+The same answer can be recorded without a visit, from PlaceDetail's capacity card ("Doesn't refer" beside Save). That path matters because the alternative - the rating screen's `Never` - is a *seed*: permanent, with no annual re-ask. A phone call that settles the question deserves the real, self-expiring observation.
 
 ## 12. eRSP migration - what to ask for (answering the open question)
 

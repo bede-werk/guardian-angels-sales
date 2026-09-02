@@ -241,6 +241,50 @@ describe('eligibility() guards', () => {
     assert.equal(eligibilityF({ place: snoozedPast, today: TODAY, lastVisitDate: null, lockedElsewhere: false, config }).eligible, true);
   });
 
+  // --- the not-qualified gate (2026-09-02) ---------------------------------
+  //
+  // capacityQualified === false means the place told us, or the rep rated,
+  // that it does not refer to homecare at all. Generator-only by
+  // construction: eligibility() is reached from scheduleGenerator's day
+  // builder and scheduleDraft's two candidate-selection paths and nowhere
+  // else, so manual planning and "Log a visit" are untouched.
+  test('not qualified: excluded from the generator', () => {
+    const p = place();
+    const result = eligibilityF({ place: p, today: TODAY, lastVisitDate: null, lockedElsewhere: false, capacityQualified: false, config });
+    assert.equal(result.eligible, false);
+    assert.equal(result.reason, 'not_qualified');
+  });
+
+  test('not qualified: null and true both stay eligible', () => {
+    const p = place();
+    // null is the case that matters - it means NOBODY HAS BEEN ASKED, which
+    // is every place in the book today. If this ever reads as ineligible the
+    // exploration tier has nothing left to propose and the planner goes dark.
+    assert.equal(eligibilityF({ place: p, today: TODAY, lastVisitDate: null, lockedElsewhere: false, capacityQualified: null, config }).eligible, true);
+    assert.equal(eligibilityF({ place: p, today: TODAY, lastVisitDate: null, lockedElsewhere: false, capacityQualified: true, config }).eligible, true);
+    // Omitted entirely - the parameter defaults to null, so an older caller
+    // that has not been taught to pass it cannot accidentally exclude anyone.
+    assert.equal(eligibilityF({ place: p, today: TODAY, lastVisitDate: null, lockedElsewhere: false, config }).eligible, true);
+  });
+
+  test('not qualified: a due commitment bypasses it', () => {
+    // Somebody explicitly asked us back on a date. A standing promise
+    // outranks a judgment about referral volume - same treatment the hard
+    // floor gets, and for the same reason. do_not_visit remains the tool for
+    // "drop them even so".
+    const p = place();
+    const result = eligibilityF({ place: p, today: TODAY, lastVisitDate: null, nextVisitDate: TODAY, lockedElsewhere: false, capacityQualified: false, config });
+    assert.equal(result.eligible, true);
+  });
+
+  test('not qualified: do_not_visit still reports first', () => {
+    // Precedence, not redundancy: both exclude, but the REASON is what the UI
+    // renders, and "you marked this do-not-visit" is the more actionable one.
+    const p = place({ do_not_visit: true });
+    const result = eligibilityF({ place: p, today: TODAY, lastVisitDate: null, lockedElsewhere: false, capacityQualified: false, config });
+    assert.equal(result.reason, 'do_not_visit');
+  });
+
   test('do_not_visit always wins, regardless of everything else', () => {
     const p = place({ do_not_visit: true });
     const result = eligibilityF({ place: p, today: TODAY, lastVisitDate: null, lockedElsewhere: false, config });

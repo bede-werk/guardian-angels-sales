@@ -128,6 +128,11 @@ export default function Places({ userId }) {
                 {filters.capacityLevels.map((l) => <option key={l} value={l}>{CAPACITY_LABELS[l]}</option>)}
                 <option disabled>──────────</option>
                 <option value={ALL_STAR_OPTION}>★ All-stars{filters.allStarCount ? ` (${filters.allStarCount})` : ''}</option>
+                {/* Not a fourth level - it is the absence of one. Sits below
+                    the separator with all-stars because both answer "how much
+                    does this place matter" without being a rung on the scale.
+                    This is the only way to audit what has been disqualified. */}
+                <option value="not_qualified">Not qualified</option>
               </select>
             </div>
             <div>
@@ -198,7 +203,12 @@ export default function Places({ userId }) {
                   <td><strong>{p.name}</strong></td>
                   <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}><AllStarChip isAllStar={p.is_all_star} /></td>
                   <td><CategoryChip category={p.category} /></td>
-                  <td><CapacityChip level={p.capacity_level} /></td>
+                  {/* capacity_qualified is the COMPUTED answer (declared +
+                      seed + measured), not the raw refers_to_homecare seed
+                      column - a place disqualified through a real pre-qual
+                      conversation (capacity_observations) carries a null
+                      seed and would not show here on the raw column alone. */}
+                  <td><CapacityChip level={p.capacity_level} notQualified={p.capacity_qualified === false} /></td>
                   <td className="muted tiny">{p.region}</td>
                   <td className="tiny">
                     {p.referral_metrics.lifetime_referrals > 0 ? (

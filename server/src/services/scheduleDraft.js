@@ -293,6 +293,12 @@ async function buildCandidatePool(db, { today }) {
     // in EXPLORATION, 'fresh' means out. See schedulingEngine.js's
     // effectiveCapacityConfidence/rankKey.
     capacityConfidence: capacityByPlace.get(place.id)?.confidence ?? null,
+    // Qualification (2026-09-02): `false` drops the place out of the
+    // generator entirely - see schedulingEngine.js's eligibility(). `?? null`
+    // is load-bearing: null means nobody has been asked, which must stay
+    // ELIGIBLE, so a place missing from capacityByPlace can never be
+    // accidentally excluded.
+    capacityQualified: capacityByPlace.get(place.id)?.qualified ?? null,
   }));
 }
 

@@ -34,49 +34,67 @@ module.exports = {
   // Tunables for services/capacity.js (capacity-computation-spec.md). Single
   // scale across every category - see the spec's §4 for why per-category
   // thresholds were rejected.
-  // Retuned 2026-08-23 (was 6/16). Bede's call, against his own market: at a
-  // 16/month bar essentially nothing in this book ever reaches high, so the
-  // top row of CADENCE_DAYS would never apply to anything. Only places
-  // carrying a real NUMBER re-bucket when these move (2 of 263 at the time of
-  // the change) - CATEGORY_CAPACITY_SEED below assigns levels directly, so
-  // the ~99% of places still on the category guess are untouched by a
-  // threshold change. These bite later, as pre-qualification actually
-  // happens, which is why they were worth getting right before that data
-  // exists rather than after.
+  //
+  // RETUNED 2026-09-02 (was 4/11, and 6/16 before that). Bede's read on his
+  // own market, after two rounds of it being wrong in the same direction:
+  // "I largely overestimated the amount of referrals that would put a place
+  // into the high category." At 11/month nothing in homecare at this agency's
+  // size ever reaches high, so the top row of CADENCE_DAYS was unreachable by
+  // construction - the exact failure the 4/11 retune was supposed to fix and
+  // did not go far enough on.
+  //
+  // The scale now reads as three decisions rather than three numbers:
+  //
+  //   4+/month  -> high    target hard, build the relationship fast
+  //   1-3/month -> medium  keep visiting, do not over-invest
+  //   <1/month  -> low     refers genuinely but rarely (elder law, churches,
+  //                        funeral homes). Stored as 0 - see below.
+  //   never     -> not a level at all. places.refers_to_homecare = false,
+  //                excluded from the route planner (migration 20260902000000).
+  //
+  // WHY `low` IS NOW REACHED BY ZERO. monthly_referrals is an integer and the
+  // pre-qual form rounds to one, so "less than one a month" has no
+  // representation except 0. That is only safe because the qualification
+  // question is a SEPARATE field now: 0 + refers=true is the low tier, 0 +
+  // refers=false is out of the book. Before that split they were the same
+  // answer, which is why the old scale had no honest home for the ~221 places
+  // that refer a few times a year.
+  //
+  // NOTE that MEDIUM_MIN and HIGH_MIN now sit 3 apart on a 0-5 scale, so the
+  // old "keep every seed value at least 2 away from a boundary" rule is dead -
+  // there is no room for it. A one-digit threshold nudge from the Settings
+  // page CAN now re-level a whole tier of the book. That is the accepted cost
+  // of a scale that matches reality; the rating screen prints which bucket
+  // each choice lands in, computed live, so the coupling stays visible.
   CAPACITY_THRESHOLDS: {
-    MEDIUM_MIN: 4, // 0-3 => low
-    HIGH_MIN: 11, // 4-10 => medium, 11+ => high
+    MEDIUM_MIN: 1, // 0 => low ("less than one a month", when qualified)
+    HIGH_MIN: 4, // 1-3 => medium, 4+ => high
   },
 
-  // The four choices the place capacity rating screen offers, in
+  // The rate behind each choice on the place capacity rating screen, in
   // referrals/month - the human seed that stands in for a real pre-qual
-  // answer until one exists (see services/capacity.js's resolution ladder and
-  // migration 20260823000000, which backfilled these from the old
-  // tier/is_priority pair).
+  // answer until one exists (see services/capacity.js's resolution ladder).
   //
-  // Same unit as capacity_observations.monthly_referrals on purpose: a seed
-  // is a guess at exactly the quantity a pre-qual answer measures, which is
-  // what makes it legitimate to substitute one for the other.
+  // THREE VALUES, FOUR CHOICES. The screen offers major / average /
+  // occasional / never; only the first three are rates. `never` is not a
+  // number and deliberately has no entry here - it writes
+  // places.refers_to_homecare = false, because "they don't refer to homecare"
+  // answers a different question than "how many." Giving it a value would
+  // have put it back on the same integer scale as `occasional` (both 0) and
+  // re-created exactly the collapse migration 20260902000000 exists to undo.
   //
-  // Every value deliberately sits at least 2 away from a CAPACITY_THRESHOLDS
-  // boundary. Both thresholds are independently editable from the Settings
-  // page with no cross-validation against these numbers, so a value sitting
-  // ON a boundary would let a one-digit threshold tweak silently re-level a
-  // whole tier of the book. The rating screen shows which bucket each choice
-  // currently lands in, computed live from the thresholds, so the coupling
-  // stays visible rather than silent.
+  // Renamed from major/strong/steady/occasional 2026-09-02. Bede's wording,
+  // and the names are more conservative on purpose: the old set had two
+  // choices ("strong", "steady") that both sounded like praise and between
+  // them held 97 of 268 places, which is how the middle of the book inflated.
   //
-  // `major` and `strong` both resolve to high at the shipped thresholds, and
-  // that is intended: capacity has three levels, so any four-choice scale
-  // collapses somewhere, and the gap between "great account" and "best
-  // account" matters less for cadence than the gap between "occasional" and
-  // "steady." The distinction survives as places.priority_score, which is the
-  // EXPLORATION tier's tie-break within a capacity level.
+  // Remapped values, not just renamed - see migration 20260902010000 for the
+  // old -> new table and the live distribution it produces (high 21, medium
+  // 26, low 221).
   CAPACITY_SEED_VALUES: {
-    major: 15,
-    strong: 13,
-    steady: 7,
-    occasional: 1,
+    major: 5,
+    average: 2,
+    occasional: 0,
   },
 
   // How many all-star places the book is meant to hold (see migration
@@ -123,13 +141,29 @@ module.exports = {
   // not just the spec's illustrative examples (which used category names -
   // 'SNF/Rehab', 'ALF', 'Legal and Trust' - that don't match this app's
   // actual, messier category strings).
+  // RETUNED 2026-09-02, alongside the threshold/seed-value rescale above.
+  // Bede's call, checked against what this book's categories have actually
+  // produced (46 of 75 lifetime referrals came from 3 Community Partners; 6
+  // total came from every hospital/rehab/PT/senior-living place combined) -
+  // hospitals, senior living, and PT dropped from `high` to `medium`. Rehab
+  // and Senior Advisors stay `high`: Bede's explicit call to keep them there
+  // despite the same thin evidence, so they are not a hedge that quietly
+  // reverts on the next pass - a real judgment, just not one this table's
+  // own numbers argue for on their own.
+  //
+  // INERT FOR EVERY EXISTING PLACE. All 268 places on file already carry an
+  // explicit places.capacity_seed (from the 20260823000000 backfill or a
+  // rating since), which supersedes this table outright in the resolution
+  // ladder - see computeCapacityPure. This only seeds a place that has NEVER
+  // been rated and has no measured referral floor: a brand-new hospital
+  // added tomorrow, not any hospital already in the book.
   CATEGORY_CAPACITY_SEED: [
-    [/hospital/i, 'high'],
     [/rehab/i, 'high'],
-    [/physical therapy/i, 'high'],
-    [/senior living|assisted living|independent living|memory care/i, 'high'],
     [/senior advisor/i, 'high'],
     [/case manager/i, 'high'],
+    [/hospital/i, 'medium'],
+    [/physical therapy/i, 'medium'],
+    [/senior living|assisted living|independent living|memory care/i, 'medium'],
     [/hospice/i, 'medium'],
     [/physician|concierge doc|medical/i, 'medium'],
     [/pharmac/i, 'medium'],

@@ -114,7 +114,18 @@ family (best/neutral/worst, or a direct semantic mapping for statuses).
   (strong/medium/weak -> teal/blue/grey).
 - **`CapacityChip`** (`.badge.cap-*`) - computed capacity level (high/medium/low
   -> the same teal/blue/grey scale as relationship, a different axis but the
-  same "which tier is this" visual language).
+  same "which tier is this" visual language). Takes a `notQualified` prop
+  (2026-09-02) which REPLACES the level with a struck-through `Not qualified`
+  rather than sitting beside it: a disqualified place still resolves to a
+  level underneath, and showing "Low" would file it with the 221 other
+  low-capacity places and hide the only thing that distinguishes it - that
+  it is out of the route planner. One chip, one answer.
+- **`CapacityRatingChip`** (`.badge.rate-*`) - the rep's own rating
+  (major/average/occasional/never), shown only where the rating itself is the
+  subject: the rating screen and the place form. `rate-never` is deliberately
+  NOT the last step of the blue->grey ramp the other three sit on - it is off
+  the scale, not the bottom of it - so it gets a struck-through grey instead
+  of a paler tint that would read as "slightly less than occasional".
 - **`StatusChip`** (`.badge.st-*`), new - a visit's status (planned/completed/
   skipped/snoozed). Completed reuses the "good" teal; planned reuses the
   neutral blue; skipped is grey (a passive lapse, not a verdict - see

@@ -36,6 +36,19 @@ require.cache[dbKnexPath] = {
 };
 
 const placesRouter = require('./places');
+const { computeCapacityForPlace } = require('../services/capacity');
+const schedulingConfig = require('../config/scheduling');
+
+// 'YYYY-MM-DD' n days AFTER `dateStr`, UTC-safe - the mirror of the
+// daysBefore helper capacity.test.js and referrals.test.js each keep locally.
+// Needed here because the staleness cases have to look FORWARD from an
+// observation the server just stamped with its own org-today.
+function daysAfter(dateStr, n) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + n);
+  return dt.toISOString().slice(0, 10);
+}
 
 function buildApp() {
   const app = express();
@@ -111,6 +124,162 @@ function deleteAs(userId, id) {
     headers: { 'x-test-user-id': String(userId) },
   });
 }
+
+// --- the qualification answer (2026-09-02) --------------------------------
+//
+// places.refers_to_homecare and capacity_observations.refers_to_homecare -
+// the field that separates "refers a few times a year" (low capacity, KEPT)
+// from "does not refer at all" (out of the route planner). Both store a
+// monthly rate of 0, so every test here is really checking that the two never
+// get read off the same number.
+describe('POST /api/places/rate-capacity - the `Never` rating', () => {
+  function rateAs(userId, entries) {
+    return originalFetch(`${baseUrl}/api/places/rate-capacity`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-user-id': String(userId) },
+      body: JSON.stringify(entries),
+    });
+  }
+
+  test('`Never` writes the flag alongside a zero rate', async () => {
+    const [id] = await testKnex('places').insert({ name: 'Second Baptist', category: 'Churches' }).returning('id');
+    const placeId = testKnex.extractId(id);
+
+    const res = await rateAs(1, [{ place_id: placeId, seed: 0, refers_to_homecare: false }]);
+    assert.equal(res.status, 200);
+
+    const row = await testKnex('places').where({ id: placeId }).first();
+    assert.equal(row.capacity_seed, 0);
+    assert.equal(Boolean(row.refers_to_homecare), false);
+    assert.notEqual(row.refers_to_homecare, null, 'a real false, not left unanswered');
+    assert.ok(row.capacity_seeded_at, 'rating a place stamps it out of the review queue');
+  });
+
+  test('re-rating a `Never` place clears the exclusion', async () => {
+    // The failure this guards: if the client sent `seed` without
+    // `refers_to_homecare`, the number would move and the place would stay
+    // out of the planner forever, with a UI that says "Average". A mistaken
+    // Never has to be fixable.
+    const [id] = await testKnex('places').insert({ name: 'Recovered Clinic', category: 'Physicians', refers_to_homecare: false, capacity_seed: 0 }).returning('id');
+    const placeId = testKnex.extractId(id);
+
+    const res = await rateAs(1, [{ place_id: placeId, seed: 2, refers_to_homecare: null }]);
+    assert.equal(res.status, 200);
+
+    const row = await testKnex('places').where({ id: placeId }).first();
+    assert.equal(row.capacity_seed, 2);
+    assert.equal(row.refers_to_homecare, null, 'back to unasked, which reads as eligible');
+  });
+
+  test('a string is rejected rather than coerced', async () => {
+    // 'false' is a truthy string. Coercing it would silently QUALIFY a place
+    // the caller meant to exclude - the exact wrong direction to fail in.
+    const [id] = await testKnex('places').insert({ name: 'Stringly Typed', category: 'Churches' }).returning('id');
+    const placeId = testKnex.extractId(id);
+
+    const res = await rateAs(1, [{ place_id: placeId, refers_to_homecare: 'false' }]);
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /must be true, false, or null/);
+
+    const row = await testKnex('places').where({ id: placeId }).first();
+    assert.equal(row.refers_to_homecare, null, 'nothing written');
+  });
+
+  test('the resolved capacity marks it unqualified, and a rated Never never expires', async () => {
+    const [id] = await testKnex('places').insert({ name: 'Elmwood Church', category: 'Churches' }).returning('id');
+    const placeId = testKnex.extractId(id);
+    await rateAs(1, [{ place_id: placeId, seed: 0, refers_to_homecare: false }]);
+
+    const now = await computeCapacityForPlace(testKnex, placeId, { asOf: '2026-09-02' });
+    assert.equal(now.qualified, false);
+    // Ten years on, still excluded - a SEED has no staleness clock, unlike a
+    // declared answer. Deliberate: the point of the rating is to drop places
+    // without visiting them to confirm. Visibility is the mitigation, which
+    // is why confidence stays 'unknown' and it keeps showing in the
+    // needs-pre-qualification queue.
+    const later = await computeCapacityForPlace(testKnex, placeId, { asOf: '2036-09-02' });
+    assert.equal(later.qualified, false);
+    assert.equal(later.confidence, 'unknown');
+  });
+});
+
+describe('POST /api/places/:id/capacity-observations - a disqualifying answer', () => {
+  test('records "does not refer" and expires after the staleness window', async () => {
+    const [id] = await testKnex('places').insert({ name: 'Northside Funeral Home', category: 'Funeral Homes' }).returning('id');
+    const placeId = testKnex.extractId(id);
+
+    const res = await originalFetch(`${baseUrl}/api/places/${placeId}/capacity-observations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-user-id': '1' },
+      body: JSON.stringify({ monthly_referrals: 0, refers_to_homecare: false }),
+    });
+    assert.equal(res.status, 201);
+    const observation = await res.json();
+    assert.equal(Boolean(observation.refers_to_homecare), false);
+
+    const observedAt = observation.observed_at;
+    const fresh = await computeCapacityForPlace(testKnex, placeId, { asOf: observedAt });
+    assert.equal(fresh.qualified, false);
+    assert.equal(fresh.confidence, 'fresh');
+
+    // THE ANNUAL RE-QUALIFICATION. Once the answer goes stale the exclusion
+    // lifts, so the place returns to the exploration tier and can be asked
+    // again. If this ever stops being true, one conversation buries a place
+    // permanently: excluded -> never proposed -> never visited -> never
+    // re-asked.
+    const stale = daysAfter(observedAt, schedulingConfig.CAPACITY_STALE_DAYS + 1);
+    const later = await computeCapacityForPlace(testKnex, placeId, { asOf: stale });
+    assert.equal(later.confidence, 'stale');
+    assert.equal(later.qualified, null, 'eligible again, to be re-asked');
+  });
+});
+
+// --- GET /api/places list - the "Not qualified" filter/chip reads the
+// COMPUTED answer, not the raw seed column (2026-09-02, caught in a browser
+// pass, not the unit suite - see routes/places.js's own comment on
+// capacity_qualified) --------------------------------------------------
+describe('GET /api/places - capacity=not_qualified reads the computed answer', () => {
+  function getAs(userId, query = '') {
+    return originalFetch(`${baseUrl}/api/places${query}`, { headers: { 'x-test-user-id': String(userId) } });
+  }
+
+  test('a place disqualified by a DECLARED pre-qual answer shows up too, not only a rated Never', async () => {
+    // The exact gap this locks in: places.refers_to_homecare (the seed) is
+    // null here - only capacity_observations carries the answer, via the
+    // "Add pre-qualification" -> "Doesn't refer" path, not the rating
+    // screen's Never. Filtering on the raw column alone would silently drop
+    // this place from the audit view.
+    const [id] = await testKnex('places').insert({ name: 'GET Filter Declared No', category: 'Churches' }).returning('id');
+    const placeId = testKnex.extractId(id);
+    await testKnex('capacity_observations').insert({
+      place_id: placeId, monthly_referrals: 0, source: 'manual', observed_at: '2026-09-01', refers_to_homecare: false,
+    });
+
+    const res = await getAs(1, '?capacity=not_qualified');
+    assert.equal(res.status, 200);
+    const places = await res.json(); // GET /api/places returns the array directly
+    const names = places.map((p) => p.name);
+    assert.ok(names.includes('GET Filter Declared No'), 'declared-no place must appear under the Not-qualified filter');
+
+    const row = places.find((p) => p.name === 'GET Filter Declared No');
+    assert.equal(row.capacity_qualified, false);
+  });
+
+  test('a not-qualified place is excluded from every real capacity-level filter', async () => {
+    const [id] = await testKnex('places').insert({ name: 'GET Filter Level Exclusion', category: 'Rehabilitation Centers', capacity_seed: 5 }).returning('id');
+    const placeId = testKnex.extractId(id);
+    await testKnex('capacity_observations').insert({
+      place_id: placeId, monthly_referrals: 0, source: 'manual', observed_at: '2026-09-01', refers_to_homecare: false,
+    });
+
+    // It resolves to a real level underneath (high, from the seed) - but a
+    // disqualified place must not appear under that level's filter, or the
+    // same place would double-count in both "High" and "Not qualified".
+    const res = await getAs(1, '?capacity=high');
+    const names = (await res.json()).map((p) => p.name);
+    assert.ok(!names.includes('GET Filter Level Exclusion'), 'excluded from High even though its resolved level is high');
+  });
+});
 
 describe('POST /api/places - geocode lifecycle hook', () => {
   beforeEach(async () => {

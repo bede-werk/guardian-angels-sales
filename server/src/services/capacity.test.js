@@ -88,52 +88,53 @@ describe('computeCapacityPure - asymmetry invariant', () => {
 });
 
 // Asserts the SHIPPED default thresholds (config/scheduling.js's
-// CAPACITY_THRESHOLDS, retuned 2026-08-23 from 6/16 to 4/11), on purpose:
-// these boundaries decide which cadence row every pre-qualified place gets,
-// so a change to them should have to come here and say so out loud.
+// CAPACITY_THRESHOLDS, retuned 2026-09-02 from 4/11, and 6/16 before that),
+// on purpose: these boundaries decide which cadence row every pre-qualified
+// place gets, so a change to them should have to come here and say so out
+// loud.
 describe('bucketForMonthlyReferrals - boundaries', () => {
-  test('0 -> low, 3 -> low, 4 -> medium, 10 -> medium, 11 -> high', () => {
+  test('0 -> low, 1 -> medium, 3 -> medium, 4 -> high', () => {
     assert.equal(bucketForMonthlyReferrals(0, config.CAPACITY_THRESHOLDS), 'low');
-    assert.equal(bucketForMonthlyReferrals(3, config.CAPACITY_THRESHOLDS), 'low');
-    assert.equal(bucketForMonthlyReferrals(4, config.CAPACITY_THRESHOLDS), 'medium');
-    assert.equal(bucketForMonthlyReferrals(10, config.CAPACITY_THRESHOLDS), 'medium');
-    assert.equal(bucketForMonthlyReferrals(11, config.CAPACITY_THRESHOLDS), 'high');
+    assert.equal(bucketForMonthlyReferrals(1, config.CAPACITY_THRESHOLDS), 'medium');
+    assert.equal(bucketForMonthlyReferrals(3, config.CAPACITY_THRESHOLDS), 'medium');
+    assert.equal(bucketForMonthlyReferrals(4, config.CAPACITY_THRESHOLDS), 'high');
+    assert.equal(bucketForMonthlyReferrals(40, config.CAPACITY_THRESHOLDS), 'high');
   });
 
-  // The four rating choices must each land in the bucket the rating screen
-  // promises, and must not sit ON a boundary - both thresholds are editable
-  // from the Settings page with no cross-validation against these values, so
-  // a choice with zero margin would let a one-digit tweak silently re-level a
-  // whole tier of the book. See CAPACITY_SEED_VALUES' own comment.
-  test('every seed choice lands in its intended bucket with room to spare', () => {
-    const { major, strong, steady, occasional } = config.CAPACITY_SEED_VALUES;
-    const { MEDIUM_MIN, HIGH_MIN } = config.CAPACITY_THRESHOLDS;
+  // The three rating RATES must each land in the bucket the rating screen
+  // promises. The old version of this test also demanded >= 2 of margin on
+  // either side of every threshold; that rule died with the 2026-09-02 retune
+  // (see CAPACITY_SEED_VALUES' comment) because MEDIUM_MIN and HIGH_MIN now
+  // sit 3 apart on a 0-5 scale and there is simply no room for it. What
+  // survives is the part that still holds: the choices are strictly
+  // descending and each lands where the screen says it does.
+  //
+  // `never` is deliberately absent - it is not a rate. It writes
+  // places.refers_to_homecare = false and never reaches this function.
+  test('every seed choice lands in its intended bucket', () => {
+    const { major, average, occasional } = config.CAPACITY_SEED_VALUES;
 
     assert.equal(bucketForMonthlyReferrals(major, config.CAPACITY_THRESHOLDS), 'high');
-    assert.equal(bucketForMonthlyReferrals(strong, config.CAPACITY_THRESHOLDS), 'high');
-    assert.equal(bucketForMonthlyReferrals(steady, config.CAPACITY_THRESHOLDS), 'medium');
+    assert.equal(bucketForMonthlyReferrals(average, config.CAPACITY_THRESHOLDS), 'medium');
     assert.equal(bucketForMonthlyReferrals(occasional, config.CAPACITY_THRESHOLDS), 'low');
 
-    assert.ok(major > strong && strong > steady && steady > occasional, 'seed choices must be strictly descending');
-    assert.ok(strong - HIGH_MIN >= 2, 'the lowest high choice needs margin above HIGH_MIN');
-    assert.ok(steady - MEDIUM_MIN >= 2, 'the medium choice needs margin above MEDIUM_MIN');
-    assert.ok(HIGH_MIN - steady >= 2, 'the medium choice needs margin below HIGH_MIN');
-    assert.ok(MEDIUM_MIN - occasional >= 2, 'the low choice needs margin below MEDIUM_MIN');
+    assert.ok(major > average && average > occasional, 'seed choices must be strictly descending');
+    assert.equal(Object.keys(config.CAPACITY_SEED_VALUES).length, 3, 'the rating scale carries three RATES; `never` is a qualification answer, not a value');
   });
 });
 
 describe('computeCapacityPure - the human seed rung', () => {
   const seeded = (over) => computeCapacityPure({
-    declared: null, seed: { value: 13, seededAt: '2026-08-23' }, measuredFloor: null,
+    declared: null, seed: { value: 5, seededAt: '2026-08-23' }, measuredFloor: null,
     overrideLevel: null, category: 'Churches', asOf: ASOF, config, ...over,
   });
 
   test('a seed outranks the category guess', () => {
     const r = seeded();
-    // 'Churches' seeds to low by keyword; the human said 13/mo.
+    // 'Churches' seeds to low by keyword; the human rated it `major` (5/mo).
     assert.equal(r.level, 'high');
     assert.equal(r.levelSource, 'human_seed');
-    assert.equal(r.effectiveMonthly, 13);
+    assert.equal(r.effectiveMonthly, 5);
   });
 
   test('no seed and no declared still falls through to the category guess', () => {
@@ -151,14 +152,14 @@ describe('computeCapacityPure - the human seed rung', () => {
   test('a real declared answer supersedes the seed outright, even a much lower one', () => {
     const r = seeded({ declared: { value: 2, observedAt: ASOF, source: 'prequal', personId: null } });
     assert.equal(r.effectiveMonthly, 2, 'the seed must not floor a lower declared answer');
-    assert.equal(r.level, 'low');
+    assert.equal(r.level, 'medium', 'rated major (5, high), but they said 2 - medium is the truth');
     assert.equal(r.levelSource, 'declared');
   });
 
   test('the measured floor still raises a seed, and takes the credit', () => {
-    const r = seeded({ seed: { value: 1, seededAt: '2026-08-23' }, measuredFloor: 8 });
-    assert.equal(r.effectiveMonthly, 8);
-    assert.equal(r.level, 'medium');
+    const r = seeded({ seed: { value: 0, seededAt: '2026-08-23' }, measuredFloor: 4 });
+    assert.equal(r.effectiveMonthly, 4);
+    assert.equal(r.level, 'high', 'rated occasional (0, low), but our own book says 4/mo');
     assert.equal(r.levelSource, 'measured');
   });
 
@@ -172,14 +173,92 @@ describe('computeCapacityPure - the human seed rung', () => {
 
   test('a superseded seed is returned for provenance but is not a contributor', () => {
     const r = seeded({ declared: { value: 2, observedAt: ASOF, source: 'prequal', personId: null } });
-    assert.equal(r.seed.value, 13, 'the UI still shows what the rep had guessed');
+    assert.equal(r.seed.value, 5, 'the UI still shows what the rep had guessed');
     assert.ok(!r.contributors.some((c) => c.type === 'human_seed'), 'a superseded seed contributed nothing');
   });
 
   test('an active seed IS a contributor', () => {
     const c = seeded().contributors.find((x) => x.type === 'human_seed');
-    assert.equal(c.value, 13);
+    assert.equal(c.value, 5);
     assert.equal(c.seededAt, '2026-08-23');
+  });
+});
+
+// --- QUALIFICATION (2026-09-02) ------------------------------------------
+//
+// "Does this place refer to homecare at all?" - the answer that decides
+// whether a place is in the route planner's book at all, kept deliberately
+// separate from the RATE so that "refers a few times a year" and "never
+// refers" stop being the same integer. See computeCapacityPure's own
+// QUALIFICATION block for the full reasoning.
+describe('computeCapacityPure - qualification', () => {
+  const q = (over) => computeCapacityPure({
+    declared: null, seed: null, measuredFloor: null, overrideLevel: null,
+    category: 'Churches', asOf: ASOF, config, ...over,
+  }).qualified;
+
+  test('nobody has said either way -> null, which reads as ELIGIBLE', () => {
+    assert.equal(q({}), null);
+    // A rated place is still unasked on THIS question - a rate is not a
+    // qualification answer. This is the case that covers all 268 places on
+    // the day the column shipped.
+    assert.equal(q({ seed: { value: 0, seededAt: ASOF } }), null);
+  });
+
+  test('a fresh declared "no" disqualifies', () => {
+    assert.equal(q({ declared: { value: 0, observedAt: ASOF, refersToHomecare: false } }), false);
+  });
+
+  test('a declared "no" stops disqualifying once it goes stale', () => {
+    // THE ANNUAL RE-QUALIFICATION, and it has to work this way round: a stale
+    // `false` that kept excluding would keep the place out of the planner, so
+    // it would never be visited, so it could never be re-asked - one
+    // conversation would bury a place permanently.
+    const stale = daysBefore(ASOF, config.CAPACITY_STALE_DAYS + 1);
+    assert.equal(q({ declared: { value: 0, observedAt: stale, refersToHomecare: false } }), null);
+  });
+
+  test('a rated "never" has no staleness clock and keeps excluding', () => {
+    // Deliberately asymmetric with the declared case above: nothing was
+    // observed, so there is no observation to age. The mitigation is
+    // visibility (confidence stays 'unknown', so the place stays in the
+    // needs-pre-qualification queue), not expiry.
+    const r = computeCapacityPure({
+      declared: null, seed: { value: 0, seededAt: ASOF }, measuredFloor: null,
+      overrideLevel: null, refersSeed: false, category: 'Churches', asOf: ASOF, config,
+    });
+    assert.equal(r.qualified, false);
+    assert.equal(r.confidence, 'unknown', 'still answerable - it never leaves the pre-qual queue');
+  });
+
+  test('a declared answer beats the rated one', () => {
+    assert.equal(q({ refersSeed: false, declared: { value: 2, observedAt: ASOF, refersToHomecare: true } }), true);
+  });
+
+  test('our own referral history beats any claim that they do not refer', () => {
+    // The asymmetry invariant, applied to qualification: measurement can only
+    // ever raise. If they have sent us business, they refer, and no answer to
+    // the contrary survives that.
+    assert.equal(q({ measuredFloor: 2, declared: { value: 0, observedAt: ASOF, refersToHomecare: false } }), true);
+    assert.equal(q({ measuredFloor: 2, refersSeed: false }), true);
+  });
+
+  test('a measured floor of 0 is not evidence of anything', () => {
+    // Guards a `measuredFloor != null` slip: 0 is a real value the gate can
+    // produce, and it must not read as "they refer."
+    assert.equal(q({ measuredFloor: 0, declared: { value: 0, observedAt: ASOF, refersToHomecare: false } }), false);
+  });
+
+  test('qualification is independent of the rate - low capacity is not disqualified', () => {
+    // The whole point of the split. `occasional` (0/mo) is the elder law firm
+    // sending four a year: low capacity, fully qualified, and exactly the
+    // tier the narrowing strategy means to KEEP.
+    const r = computeCapacityPure({
+      declared: { value: 0, observedAt: ASOF, refersToHomecare: true }, seed: null,
+      measuredFloor: null, overrideLevel: null, category: 'Legal & Trust', asOf: ASOF, config,
+    });
+    assert.equal(r.level, 'low');
+    assert.equal(r.qualified, true);
   });
 });
 

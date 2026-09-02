@@ -27,13 +27,19 @@ describe('visitQuery', () => {
     ]);
 
     await testKnex('places').insert([
-      // capacity_seed replaced tier/priority_score 2026-08-23. 15/mo buckets
-      // to high and 1/mo to low, so the capacity filter below separates these
-      // two unambiguously - and deliberately DISAGREES with what each
-      // category alone would seed ('Hospice' seeds medium), proving the
-      // filter reads the resolved level rather than the category guess.
-      { id: 1, name: 'Tabitha Hospice', category: 'Hospice', capacity_seed: 15, region: 'North' },
-      { id: 2, name: 'Sunrise Clinic', category: 'Physicians', capacity_seed: 1, region: 'South' },
+      // capacity_seed replaced tier/priority_score 2026-08-23; the values here
+      // are the 2026-09-02 scale (major 5, occasional 0 - see
+      // config/scheduling.js). 5/mo buckets to high and 0/mo to low, so the
+      // capacity filter below separates these two unambiguously - and
+      // deliberately DISAGREES with what each category alone would seed
+      // ('Hospice' seeds medium), proving the filter reads the resolved level
+      // rather than the category guess.
+      //
+      // 0, not 1: under the retuned thresholds MEDIUM_MIN is 1, so a seed of
+      // 1 now resolves to MEDIUM and this fixture would stop testing the low
+      // end at all. "Less than one a month" is what low means now.
+      { id: 1, name: 'Tabitha Hospice', category: 'Hospice', capacity_seed: 5, region: 'North' },
+      { id: 2, name: 'Sunrise Clinic', category: 'Physicians', capacity_seed: 0, region: 'South' },
     ]);
 
     await testKnex('people').insert([

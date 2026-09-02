@@ -35,7 +35,20 @@ export function RelationshipChip({ level, overridden }) {
 // A place's computed capacity level (services/capacity.js). `overridden`
 // works the same way RelationshipChip's does - the subtext line below it
 // (see CapacityDetail.jsx) is what actually discloses "manually set."
-export function CapacityChip({ level, overridden }) {
+// `notQualified` (places.refers_to_homecare === false) REPLACES the level
+// rather than sitting beside it, and that is the point: a disqualified place
+// still resolves to a capacity level underneath (usually low), but rendering
+// "Low" next to the 149 other low-capacity places would hide the only fact
+// that actually matters here - this one is out of the route planner, and the
+// others are not. One chip, one answer.
+export function CapacityChip({ level, overridden, notQualified }) {
+  if (notQualified) {
+    return (
+      <span className="badge rate-never" title="Does not refer to homecare - the route planner will not propose this place. You can still plan a visit by hand.">
+        Not qualified
+      </span>
+    );
+  }
   if (!level) return null;
   return (
     <span className={`badge cap-${level}`} title={overridden ? 'Set manually - see the subtext below for the computed value' : undefined}>
@@ -60,11 +73,13 @@ export function AllStarChip({ isAllStar }) {
 // form); every read-only list shows CapacityChip instead, so the app has one
 // vocabulary for "how much can this place send" wherever it's just reporting.
 //
-// Takes the choice KEY, never the raw referrals/month number: those four
-// numbers are Settings-editable, so a place rated before a retune holds a
-// value that matches no current choice, and a chip built by matching numbers
-// would silently render blank. Callers resolve the key with
-// capacityRatingKey(), which is explicit about that mismatch.
+// Takes the choice KEY, never the raw referrals/month number: the rate values
+// are Settings-editable, so a place rated before a retune holds a value that
+// matches no current choice, and a chip built by matching numbers would
+// silently render blank. Two of the four choices (`occasional` and `never`)
+// also share a stored value of 0 and are separable only by
+// places.refers_to_homecare. Callers resolve the key with capacityRatingKey(),
+// which handles both cases explicitly.
 export function CapacityRatingChip({ ratingKey }) {
   if (!ratingKey) return null;
   return <span className={`badge rate-${ratingKey}`}>{CAPACITY_RATING_LABELS[ratingKey] || ratingKey}</span>;

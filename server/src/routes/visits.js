@@ -127,10 +127,28 @@ function snapshotFromPerson(person) {
 // attributes the observation to whichever named contact was met, when there
 // is one; a staff/receptionist/nobody-only trip leaves person_id null rather
 // than guessing.
-async function maybeCapturePreQualification({ placeId, capacityMonthlyReferrals, visitId, encounters = [] }) {
-  if (capacityMonthlyReferrals === undefined || capacityMonthlyReferrals === null || capacityMonthlyReferrals === '') return;
-  const n = Number(capacityMonthlyReferrals);
-  if (!Number.isInteger(n) || n < 0) return;
+async function maybeCapturePreQualification({ placeId, capacityMonthlyReferrals, capacityRefersToHomecare, visitId, encounters = [] }) {
+  const raw = capacityMonthlyReferrals;
+  const n = Number(raw);
+  const hasNumber = !(raw === undefined || raw === null || raw === '') && Number.isInteger(n) && n >= 0;
+
+  // The qualification answer (2026-09-02). Only a real JSON `false` counts -
+  // see routes/places.js's refersToHomecareError for why strings are not
+  // coerced here.
+  const refers = typeof capacityRefersToHomecare === 'boolean' ? capacityRefersToHomecare : null;
+  const disqualifying = refers === false;
+
+  // "They don't refer to homecare" is a complete answer with NO number
+  // attached, which is exactly the case the old guard dropped on the floor -
+  // it returned early unless a rate was present, so the single most valuable
+  // pre-qual outcome could not be recorded from a visit at all.
+  if (!hasNumber && !disqualifying) return;
+
+  // DELIBERATELY NOT WRITTEN: refers === true with no number. It would set
+  // confidence to 'fresh', pulling the place out of the EXPLORATION tier for
+  // a full year, on the strength of an answer that taught us nothing about
+  // the rate. Better to keep asking. (The form only offers the number field
+  // once the answer is yes, so this is a defensive case, not a normal one.)
 
   const capacity = await computeCapacityForPlace(knex, placeId, { asOf: orgToday() });
   if (!capacity || capacity.confidence === 'fresh') return;
@@ -139,9 +157,15 @@ async function maybeCapturePreQualification({ placeId, capacityMonthlyReferrals,
   const namedEncounter = encounters.find((e) => e.person_id != null);
   await knex('capacity_observations').insert({
     place_id: placeId,
-    monthly_referrals: n,
+    // A disqualifying answer forces 0 even if a number came along with it.
+    // The two contradict each other ("we don't refer" plus a rate), and the
+    // qualification answer is the stronger statement of the pair - it is a
+    // fact about the place, where the number is an estimate of a rate that,
+    // by their own account, is zero.
+    monthly_referrals: disqualifying ? 0 : n,
     source: 'prequal',
     observed_at: observedAt,
+    refers_to_homecare: refers,
     person_id: namedEncounter ? namedEncounter.person_id : null,
     visit_id: visitId,
   });
@@ -649,7 +673,7 @@ router.post('/', async (req, res, next) => {
     });
 
     if (payload.status === 'completed') {
-      await maybeCapturePreQualification({ placeId: numericPlaceId, capacityMonthlyReferrals: req.body.capacity_monthly_referrals, visitId: id, encounters });
+      await maybeCapturePreQualification({ placeId: numericPlaceId, capacityMonthlyReferrals: req.body.capacity_monthly_referrals, capacityRefersToHomecare: req.body.capacity_refers_to_homecare, visitId: id, encounters });
       await applyCommitmentSideEffects({
         placeId: numericPlaceId,
         visitId: id,
@@ -851,7 +875,7 @@ router.patch('/:id', async (req, res, next) => {
     });
 
     if (finalStatus === 'completed') {
-      await maybeCapturePreQualification({ placeId: visit.place_id, capacityMonthlyReferrals: req.body.capacity_monthly_referrals, visitId: id, encounters: encounters || [] });
+      await maybeCapturePreQualification({ placeId: visit.place_id, capacityMonthlyReferrals: req.body.capacity_monthly_referrals, capacityRefersToHomecare: req.body.capacity_refers_to_homecare, visitId: id, encounters: encounters || [] });
       await applyCommitmentSideEffects({
         placeId: visit.place_id,
         visitId: id,

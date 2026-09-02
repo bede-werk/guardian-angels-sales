@@ -98,7 +98,7 @@ function categorySeedLevel(category, seedTable, defaultLevel) {
 // measuredFloor: number | null (already gated - see measuredFloorByPlace;
 //   this function never re-applies the exposure/count gate itself)
 // overrideLevel: 'high' | 'medium' | 'low' | null
-function computeCapacityPure({ declared, seed, measuredFloor, overrideLevel, category, asOf, config }) {
+function computeCapacityPure({ declared, seed, measuredFloor, overrideLevel, refersSeed = null, category, asOf, config }) {
   // THE CLAIMED RUNG: what someone says this place sends per month, from the
   // most credible source that has an opinion. A real pre-qual answer
   // supersedes the human seed OUTRIGHT rather than being maxed against it -
@@ -167,6 +167,52 @@ function computeCapacityPure({ declared, seed, measuredFloor, overrideLevel, cat
     confidence = daysSince(declared.observedAt, asOf) > config.CAPACITY_STALE_DAYS ? 'stale' : 'fresh';
   }
 
+  // --- QUALIFICATION (2026-09-02) ------------------------------------------
+  //
+  // "Does this place refer to homecare at all?" - a different question from
+  // "how many," with its own field on both rungs of the ladder (migration
+  // 20260902000000). Three states, and the default matters more than the
+  // other two:
+  //
+  //   true   they refer. Normal capacity rules apply.
+  //   false  they do not. Excluded from the route planner's generator
+  //          (schedulingEngine.js's eligibility).
+  //   null   NOBODY HAS SAID EITHER WAY -> treated as eligible. An unasked
+  //          place has to stay in the planner, or the exploration tier could
+  //          never surface it to be asked in the first place. Every place in
+  //          the book is null today.
+  //
+  // A DECLARED ANSWER ONLY DISQUALIFIES WHILE IT IS FRESH. This is the whole
+  // of Bede's "re-prequalify every year," and it has to work this way round:
+  // a stale `false` that kept excluding would keep the place out of the
+  // planner, so it would never be visited, so it could never be re-asked, and
+  // one conversation in 2026 would silently bury a place forever. Letting the
+  // exclusion lapse with the confidence clock costs one visit a year to a
+  // place that probably still says no - which is the price of not losing it.
+  //
+  // A SEEDED `never` HAS NO SUCH CLOCK and stays excluded indefinitely. That
+  // asymmetry is deliberate (see 20260902000000's header): the point of the
+  // rating is to drop 77 churches without visiting all 77 to confirm it. The
+  // place stays `confidence: 'unknown'`, so it remains in the "needs
+  // pre-qualification" queue and stays answerable rather than vanishing.
+  //
+  // THE MEASURED OVERRIDE. Our own referral history beats anybody's claim
+  // that they don't refer - if they have sent us business, they refer, and no
+  // answer to the contrary survives that. Same asymmetry invariant as the
+  // rate above: measurement can only ever raise, never lower. (Inert at this
+  // agency's volume - measuredFloorByPlace's gate qualifies 0 places today -
+  // but the rule has to be right before the data exists, not after.)
+  let qualified;
+  if (measuredFloor != null && measuredFloor > 0) {
+    qualified = true;
+  } else if (declared && declared.refersToHomecare != null && confidence === 'fresh') {
+    qualified = declared.refersToHomecare;
+  } else if (refersSeed != null) {
+    qualified = refersSeed;
+  } else {
+    qualified = null;
+  }
+
   // Only the rung that actually won a say appears here. A seed superseded by
   // a real declared answer is still returned on `seed` below (the UI shows
   // "you rated this 13, they said 4" as provenance) but must not show up as a
@@ -196,6 +242,9 @@ function computeCapacityPure({ declared, seed, measuredFloor, overrideLevel, cat
     isOverridden,
     confidence,
     staleAt,
+    // true | false | null - see THE QUALIFICATION block above. null means
+    // unasked and is the eligible default, NOT a missing value to backfill.
+    qualified,
     contributors,
   };
 }
@@ -249,11 +298,24 @@ async function latestObservationsByPlace(knex, placeIds, asOf) {
     .orderBy('place_id')
     .orderBy('observed_at', 'desc')
     .orderBy('id', 'desc') // tiebreak: same-day observations, latest write wins
-    .select('place_id', 'monthly_referrals', 'observed_at', 'source', 'person_id');
+    .select('place_id', 'monthly_referrals', 'observed_at', 'source', 'person_id', 'refers_to_homecare');
 
   for (const r of rows) {
     if (!out.has(r.place_id)) {
-      out.set(r.place_id, { value: r.monthly_referrals, observedAt: r.observed_at, source: r.source, personId: r.person_id });
+      // refers_to_homecare is normalised to a real boolean or null - SQLite
+      // stores booleans as 0/1 integers, and `0` is falsy but `!= null`, so
+      // computeCapacityPure's `declared.refersToHomecare != null` check would
+      // pass on a raw 0 and then assign it as the `qualified` value. A place
+      // that answered "no" would read qualified === 0, which is falsy enough
+      // to exclude correctly but is not `false` and breaks any === comparison
+      // downstream (the client renders three distinct states off this).
+      out.set(r.place_id, {
+        value: r.monthly_referrals,
+        observedAt: r.observed_at,
+        source: r.source,
+        personId: r.person_id,
+        refersToHomecare: r.refers_to_homecare == null ? null : Boolean(r.refers_to_homecare),
+      });
     }
   }
   return out;
@@ -325,7 +387,7 @@ async function computeCapacityForPlaces(knex, placeIds, { asOf, config = default
 
   const places = await knex('places')
     .whereIn('id', placeIds)
-    .select('id', 'category', 'capacity_seed', 'capacity_seeded_at', 'capacity_override_level', 'capacity_override_reason', 'capacity_override_at');
+    .select('id', 'category', 'capacity_seed', 'capacity_seeded_at', 'capacity_override_level', 'capacity_override_reason', 'capacity_override_at', 'refers_to_homecare');
 
   const [declaredByPlace, measuredByPlace] = await Promise.all([
     latestObservationsByPlace(knex, placeIds, date),
@@ -342,7 +404,11 @@ async function computeCapacityForPlaces(knex, placeIds, { asOf, config = default
     // this rung existed. Not missing data to backfill.
     const seed = place.capacity_seed == null ? null : { value: place.capacity_seed, seededAt: place.capacity_seeded_at || null };
 
-    const result = computeCapacityPure({ declared, seed, measuredFloor, overrideLevel, category: place.category, asOf: date, config });
+    // Same 0/1 normalisation as the declared side above - places.
+    // refers_to_homecare comes back as an integer from SQLite.
+    const refersSeed = place.refers_to_homecare == null ? null : Boolean(place.refers_to_homecare);
+
+    const result = computeCapacityPure({ declared, seed, measuredFloor, overrideLevel, refersSeed, category: place.category, asOf: date, config });
 
     out.set(place.id, {
       ...result,

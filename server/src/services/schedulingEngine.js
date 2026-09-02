@@ -166,11 +166,11 @@ function explorationRank({ level, confidence, daysWaiting, config }) {
 // Precedence: do_not_visit excludes always, even over a due commitment (the
 // ultimate manual veto) -> a visit already planned for TODAY excludes always
 // too, for the same reason (Manual Visit Planning spec §7.1/§9 - see below)
-// -> a due commitment (nextVisitDate <= today) bypasses the hard floor only,
-// since a human explicitly asking us back is exactly the justification the
-// floor exists to protect against overriding -> every other guard (snooze,
-// locked-elsewhere, and the floor itself when there's no due commitment)
-// applies normally.
+// -> a due commitment (nextVisitDate <= today) bypasses the hard floor AND
+// the not-qualified gate, since a human explicitly asking us back is exactly
+// the justification those exist to protect against overriding -> every other
+// guard (snooze, locked-elsewhere, not-qualified, and the floor itself when
+// there's no due commitment) applies normally.
 //
 // plannedVisitDates (Step 3 of the 2026-08 remediation ticket): every OTHER
 // planned visit this place already has on the books, checked against the
@@ -180,7 +180,7 @@ function explorationRank({ level, confidence, daysWaiting, config }) {
 // NOT folded into lastVisitDate: that field also drives urgency()/rankKey's
 // cadence math below, and a planned-but-not-yet-happened visit must not
 // affect how overdue a place LOOKS - only whether it's eligible at all.
-function eligibility({ place, today, lastVisitDate, nextVisitDate, plannedVisitDates = [], lockedElsewhere, config }) {
+function eligibility({ place, today, lastVisitDate, nextVisitDate, plannedVisitDates = [], lockedElsewhere, capacityQualified = null, config }) {
   // The live-mark rule itself lives in services/doNotVisit.js - one predicate
   // for the ranker, the manual-plan policy layer, "Log a visit" and the route
   // planner's draft views alike (see that module's header). Only the
@@ -207,6 +207,29 @@ function eligibility({ place, today, lastVisitDate, nextVisitDate, plannedVisitD
   if (place.snooze_until && place.snooze_until >= today) return { eligible: false, reason: 'snoozed' };
   if (lockedElsewhere) return { eligible: false, reason: 'locked_elsewhere' };
   if (!commitmentDue) {
+    // NOT QUALIFIED (2026-09-02) - the place told us, or the rep rated, that
+    // it does not refer to homecare at all. See capacity.js's QUALIFICATION
+    // block for the three states and why `null` (nobody has said) must read
+    // as eligible.
+    //
+    // GENERATOR-ONLY BY CONSTRUCTION, which is Bede's call and the reason
+    // this check lives here rather than in doNotVisit.js. eligibility() is
+    // reached from exactly three places - scheduleGenerator's day builder and
+    // scheduleDraft's two candidate-selection paths - so a disqualified place
+    // stops being PROPOSED while staying fully available to manual planning,
+    // to "Log a visit", and to the Places directory. "Out of the rotation,
+    // still available for a marketing stop."
+    //
+    // A DUE COMMITMENT BYPASSES IT, same as the hard floor below and for the
+    // same reason: somebody explicitly asked us to come back on a date, and a
+    // standing promise outranks a judgment about referral volume. Only
+    // do_not_visit and already_planned_today are absolute (see the precedence
+    // note in this function's header) - if a non-referring place should be
+    // dropped even when a promise is outstanding, do_not_visit is the tool
+    // that already does that.
+    if (capacityQualified === false) {
+      return { eligible: false, reason: 'not_qualified' };
+    }
     if (isFloorConflict({ lastVisitDate, today, config })) {
       return { eligible: false, reason: 'hard_floor' };
     }
@@ -297,11 +320,11 @@ function compareRankKeys(a, b) {
   return 0;
 }
 
-// candidates: [{ place, lastVisitDate, recentCompletedCount, nextVisitDate, plannedVisitDates, lockedElsewhere, relationshipLevel, capacityLevel, capacityConfidence }]
+// candidates: [{ place, lastVisitDate, recentCompletedCount, nextVisitDate, plannedVisitDates, lockedElsewhere, relationshipLevel, capacityLevel, capacityConfidence, capacityQualified }]
 // Filters out ineligible candidates, then sorts the rest by rankKey.
 function rankCandidates(candidates, { today, config }) {
   return candidates
-    .filter((c) => eligibility({ place: c.place, today, lastVisitDate: c.lastVisitDate, nextVisitDate: c.nextVisitDate, plannedVisitDates: c.plannedVisitDates, lockedElsewhere: c.lockedElsewhere, config }).eligible)
+    .filter((c) => eligibility({ place: c.place, today, lastVisitDate: c.lastVisitDate, nextVisitDate: c.nextVisitDate, plannedVisitDates: c.plannedVisitDates, lockedElsewhere: c.lockedElsewhere, capacityQualified: c.capacityQualified, config }).eligible)
     .map((c) => ({ ...c, rankKey: rankKey({ ...c, today, config }) }))
     .sort((a, b) => compareRankKeys(a.rankKey, b.rankKey));
 }
