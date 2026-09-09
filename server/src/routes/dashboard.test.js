@@ -303,6 +303,63 @@ describe('GET /api/dashboard', () => {
 
   // ---------------------------------------------------- 4/5. referrals
 
+  describe('due_now (rotation-spec.md §8)', () => {
+    // The three seeded places have created_at = now, so they anchor on the
+    // dashboard's date and are FILL. This one entered the book long ago and
+    // is Quarterly (category seed for an unrated Hospice is medium -> 21d,
+    // but there is no seed here so the category table decides).
+    before(async () => {
+      // The seeded places default created_at to the REAL clock, which is
+      // decades before this file's TODAY - pin them to TODAY so they anchor
+      // on the dashboard date and read as not yet due.
+      await testKnex('places').whereIn('id', [1, 2, 3]).update({ created_at: `${TODAY} 12:00:00` });
+      await testKnex('places').insert({ id: 4, name: 'Old Church', category: 'Churches', city: 'Lincoln', created_at: '2098-01-01 12:00:00' });
+    });
+    after(async () => {
+      await testKnex('places').where({ id: 4 }).del();
+    });
+
+    test('counts every eligible place into exactly one of promise, due, or fill', async () => {
+      const body = await get();
+      const d = body.due_now;
+      assert.equal(d.promises + d.due + d.fill, 4, 'four eligible places');
+      assert.equal(d.limit, dashboardConfig.DUE_NOW_LIMIT);
+    });
+
+    test('a place that entered the book longer ago than its cadence is due, and listed with its explain', async () => {
+      const body = await get();
+      const d = body.due_now;
+      assert.equal(d.due, 1);
+      assert.equal(d.fill, 3);
+      assert.equal(d.items.length, 1);
+      assert.equal(d.items[0].place_id, 4);
+      assert.equal(d.items[0].explain.band, 'due');
+      assert.equal(d.items[0].explain.anchorKind, 'never');
+      assert.deepEqual(d.by_label, [{ label: d.items[0].explain.cadenceLabel, count: 1 }]);
+    });
+
+    test('a due commitment counts as a promise and leads the list', async () => {
+      await testKnex('place_commitments').insert({ place_id: 1, promised_date: TODAY, created_by_user_id: 1 });
+      const body = await get();
+      const d = body.due_now;
+      assert.equal(d.promises, 1);
+      assert.equal(d.items[0].place_id, 1);
+      assert.equal(d.items[0].explain.band, 'promise');
+      assert.equal(d.items[0].explain.promiseDate, TODAY);
+    });
+
+    test('fill places are counted but never listed', async () => {
+      const body = await get();
+      assert.ok(body.due_now.items.every((i) => i.explain.band !== 'fill'));
+    });
+
+    test('is the same list for every rep - the pool is shared', async () => {
+      const a = await get(1);
+      const b = await get(2);
+      assert.deepEqual(b.due_now, a.due_now);
+    });
+  });
+
   describe('referrals', () => {
     const daysAgo = (n) => {
       const d = new Date(Date.now() - n * 86400000);
@@ -393,6 +450,50 @@ describe('GET /api/dashboard', () => {
     // person_id is SET NULL when a person is deleted (detach-not-delete), so
     // there is nobody left to credit — the row must drop out of the
     // leaderboard rather than appear as a nameless partner.
+    test('ranks by payer value, not count - and a bigger count can lose', async () => {
+      // Two private-pay referrals (weight 1.0 each = 2.0) beat three waiver
+      // ones (0.3 each = 0.9). This is the whole point of the payer weights,
+      // and it caught a real bug on 2026-09-04: the value expression was
+      // shared between ORDER BY and SELECT, and stripping its "desc" put the
+      // LOWEST-value partner at the top of the leaderboard.
+      await testKnex('referrals').insert([
+        { person_id: 1, referral_date: TODAY, class: 'private_pay' },
+        { person_id: 1, referral_date: TODAY, class: 'private_pay' },
+        { person_id: 2, referral_date: TODAY, class: 'medicaid_waiver' },
+        { person_id: 2, referral_date: TODAY, class: 'medicaid_waiver' },
+        { person_id: 2, referral_date: TODAY, class: 'medicaid_waiver' },
+      ]);
+      const body = await get();
+      const [first, second] = body.top_referral_partners.items;
+      assert.equal(first.person_id, 1, 'two private-pay referrals outrank three waiver ones');
+      assert.ok(first.value > second.value, 'ordered by value, descending');
+      assert.equal(second.lifetime_referrals, 3, 'even though the second has more referrals');
+      assert.deepEqual(first.mix, { private_pay: 2, va: 0, medicaid_waiver: 0 });
+    });
+
+    test('a referrer at an internal place is left off the leaderboard entirely', async () => {
+      // Our own office taking a call-in is not a partner sending business
+      // (rotation-spec.md §3.8).
+      await testKnex('places').insert({ id: 5, name: 'Our Office', category: 'Community Partners', is_internal: true });
+      await testKnex('people').insert({ id: 5, name: 'Staff Member', place_id: 5 });
+      // place_id is the referral's own snapshot, stamped from the person at
+      // write time (routes/referrals.js) - the partner/call-in split reads
+      // it, the same attribution capacity's measured floor uses.
+      await testKnex('referrals').insert([
+        { person_id: 5, place_id: 5, referral_date: TODAY, class: 'private_pay' },
+        { person_id: 5, place_id: 5, referral_date: TODAY, class: 'private_pay' },
+        { person_id: 5, place_id: 5, referral_date: TODAY, class: 'private_pay' },
+      ]);
+      const body = await get();
+      assert.ok(!body.top_referral_partners.items.some((i) => i.person_id === 5), 'internal staff never appear');
+      // They are still tracked, and the split says where the business came from.
+      assert.equal(body.recent_referrals.recent_internal, 3);
+      assert.equal(body.recent_referrals.recent_partner, body.recent_referrals.recent_total - 3);
+      await testKnex('referrals').where({ person_id: 5 }).del();
+      await testKnex('people').where({ id: 5 }).del();
+      await testKnex('places').where({ id: 5 }).del();
+    });
+
     test('a referral with no person is excluded from the leaderboard', async () => {
       await testKnex('referrals').insert([
         { person_id: null, place_id: 1, referral_date: daysAgo(1) },

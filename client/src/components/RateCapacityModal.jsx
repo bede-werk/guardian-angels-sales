@@ -88,16 +88,16 @@ export default function RateCapacityModal({ onClose, onSaved }) {
   const [pending, setPending] = useState({});
   // place_id -> boolean. Separate from `pending` because the two answer
   // different questions and either can be changed without the other: capacity
-  // is "how much do they send," all-star is "does this one outrank its own
+  // is "how much do they send," key account is "does this one outrank its own
   // volume." Merging them into a single pending map would make "I only
   // toggled the star" indistinguishable from "I re-confirmed the rating."
-  const [pendingStars, setPendingStars] = useState({});
-  const [allStarTarget, setAllStarTarget] = useState(0);
+  const [pendingKeys, setPendingStars] = useState({});
+  const [keyAccountTarget, setAllStarTarget] = useState(0);
   const [editingIds, setEditingIds] = useState(() => new Set());
 
   useEffect(() => {
     // A-Z within each category group below - the directory's default order
-    // (all-stars first, then capacity) would sort this screen by the very
+    // (key accounts first, then capacity) would sort this screen by the very
     // thing it exists to let you change.
     api.places({ sort: 'name_asc' })
       .then(setPlaces)
@@ -105,7 +105,7 @@ export default function RateCapacityModal({ onClose, onSaved }) {
       .finally(() => setLoading(false));
     // The target only - the COUNT is derived live from `places` + pending
     // edits below, so it moves as you toggle rather than lagging a save.
-    api.filters().then((f) => setAllStarTarget(f.allStarTarget || 0)).catch(() => {});
+    api.filters().then((f) => setAllStarTarget(f.keyAccountTarget || 0)).catch(() => {});
   }, []);
 
   // THE PENDING MAP HOLDS A RATING KEY, NOT A NUMBER (changed 2026-09-02).
@@ -141,7 +141,7 @@ export default function RateCapacityModal({ onClose, onSaved }) {
   }
 
   function currentStar(place) {
-    return Object.prototype.hasOwnProperty.call(pendingStars, place.id) ? pendingStars[place.id] : !!place.is_all_star;
+    return Object.prototype.hasOwnProperty.call(pendingKeys, place.id) ? pendingKeys[place.id] : !!place.is_key_account;
   }
 
   function toggleStar(place) {
@@ -150,7 +150,7 @@ export default function RateCapacityModal({ onClose, onSaved }) {
       const picked = !currentStar(place);
       // Back to the saved value = no longer a change, so drop the entry
       // entirely rather than leaving a no-op that inflates the save count.
-      if (picked === !!place.is_all_star) delete next[place.id];
+      if (picked === !!place.is_key_account) delete next[place.id];
       else next[place.id] = picked;
       return next;
     });
@@ -245,12 +245,12 @@ export default function RateCapacityModal({ onClose, onSaved }) {
       // own row vanish mid-pass, which is disorienting and hides mistakes.
       const touched =
         Object.prototype.hasOwnProperty.call(pending, p.id) ||
-        Object.prototype.hasOwnProperty.call(pendingStars, p.id);
+        Object.prototype.hasOwnProperty.call(pendingKeys, p.id);
       if (unratedOnly && p.capacity_seeded_at && !touched) return false;
       if (!term) return true;
       return p.name.toLowerCase().includes(term) || (p.category || '').toLowerCase().includes(term);
     });
-  }, [places, search, unratedOnly, pending, pendingStars]);
+  }, [places, search, unratedOnly, pending, pendingKeys]);
 
   // Grouped by category, which is how the judgment actually gets made: a rep
   // comparing all their hospices to each other rates far more consistently
@@ -265,14 +265,14 @@ export default function RateCapacityModal({ onClose, onSaved }) {
     return [...byCategory.entries()].sort((a, b) => a[0].localeCompare(b[0]));
   }, [filtered]);
 
-  const changeCount = Object.keys(pending).length + Object.keys(pendingStars).length;
+  const changeCount = Object.keys(pending).length + Object.keys(pendingKeys).length;
   const unratedCount = places.filter((p) => !p.capacity_seeded_at).length;
   // Counted live off pending edits, not off the server's number, so the tally
   // moves the instant a star is toggled. This visible count IS the mechanism
-  // that keeps all-star scarce - see migration 20260824000000 on why the flag
+  // that keeps key account scarce - see migration 20260824000000 on why the flag
   // it replaces died without one.
-  const allStarCount = places.filter((p) => currentStar(p)).length;
-  const overTarget = allStarTarget > 0 && allStarCount > allStarTarget;
+  const keyAccountCount = places.filter((p) => currentStar(p)).length;
+  const overTarget = keyAccountTarget > 0 && keyAccountCount > keyAccountTarget;
 
   async function save() {
     setSaving(true);
@@ -280,7 +280,7 @@ export default function RateCapacityModal({ onClose, onSaved }) {
     try {
       // One entry per touched place, carrying whichever of the two fields
       // actually changed - the server treats an absent key as "leave it".
-      const ids = new Set([...Object.keys(pending), ...Object.keys(pendingStars)]);
+      const ids = new Set([...Object.keys(pending), ...Object.keys(pendingKeys)]);
       const entries = [...ids].map((id) => {
         const entry = { place_id: Number(id) };
         if (Object.prototype.hasOwnProperty.call(pending, id)) {
@@ -292,7 +292,7 @@ export default function RateCapacityModal({ onClose, onSaved }) {
           entry.seed = seedForKey(key);
           entry.refers_to_homecare = refersForKey(key);
         }
-        if (Object.prototype.hasOwnProperty.call(pendingStars, id)) entry.is_all_star = pendingStars[id];
+        if (Object.prototype.hasOwnProperty.call(pendingKeys, id)) entry.is_key_account = pendingKeys[id];
         return entry;
       });
       await api.rateCapacity(entries);
@@ -340,10 +340,10 @@ export default function RateCapacityModal({ onClose, onSaved }) {
               only when over - a budget you can only see once you have blown
               it is not a budget. */}
           <div className={overTarget ? 'warn-banner' : 'tiny muted'}>
-            <strong>★ {allStarCount} of {allStarTarget} all-stars</strong>
+            <strong>★ {keyAccountCount} of {keyAccountTarget} key accounts</strong>
             {overTarget
-              ? ` — over target. Nothing stops you, but the whole point of all-star is that it stays scarce: past ${allStarTarget} or so it starts meaning "most places" instead of "the ones that matter most."`
-              : '. The handful of places that matter most.'}
+              ? ` — over target. Nothing stops you, but the whole point of key account is that it stays scarce: past ${keyAccountTarget} or so it starts meaning "most places" instead of "the ones we are betting on."`
+              : '. The few places we have decided to invest in regardless of what the numbers say yet.'}
           </div>
 
           {loading ? (
@@ -375,7 +375,7 @@ export default function RateCapacityModal({ onClose, onSaved }) {
                           onClick={saving ? undefined : () => (editing ? stopEditing(place.id) : startEditing(place.id))}
                         >
                           <span className="tiny" style={{ flex: 1, minWidth: 140 }}>
-                            {currentStar(place) && <span title="All-star" style={{ color: 'var(--mauve)', fontWeight: 700 }}>★ </span>}
+                            {currentStar(place) && <span title="Key account" style={{ color: 'var(--mauve)', fontWeight: 700 }}>★ </span>}
                             {place.name}
                             {!editing && (
                               <span className="muted">
@@ -417,8 +417,8 @@ export default function RateCapacityModal({ onClose, onSaved }) {
                                 variant={currentStar(place) ? 'primary' : 'secondary'}
                                 title={
                                   currentStar(place)
-                                    ? 'Remove this place from the all-stars'
-                                    : 'Mark as an all-star: one of the handful of places that matter most'
+                                    ? 'Remove this place from the key accounts'
+                                    : 'Mark as a key account: one of the few places we have decided to invest in regardless of what the numbers say yet'
                                 }
                                 onClick={(e) => { e.stopPropagation(); toggleStar(place); }}
                                 disabled={saving}

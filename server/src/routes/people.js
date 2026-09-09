@@ -7,7 +7,7 @@
 const express = require('express');
 const knex = require('../db/knex');
 const { validatePhone } = require('../services/phone');
-const { referralMetricsByPersonId, summarizeReferralDates, metricsFor } = require('../services/referralMetrics');
+const { referralMetricsByPersonId, summarizeReferralDates, metricsFor, payerMixByPersonId, payerMixFor } = require('../services/referralMetrics');
 const { compareDatesAsc } = require('../services/sortHelpers');
 const { computeRelationshipForPeople } = require('../services/relationship');
 const { attachEncounters, SUMMARY_COLUMNS } = require('../services/visitEncounters');
@@ -337,6 +337,7 @@ router.get('/people/:id', async (req, res, next) => {
       visits,
       referrals,
       referral_metrics: summarizeReferralDates(referrals.map((r) => r.referral_date)),
+      payer_mix: payerMixFor(await payerMixByPersonId(knex, [person.id], orgToday()), person.id),
       relationship: relationshipByPerson.get(person.id) || null,
     });
   } catch (err) {

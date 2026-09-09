@@ -2949,3 +2949,132 @@ Login passwords, since §10 called Lisa Marks "passwordless" and she isn't: **Ni
 (id 4)** logs in with `Angels#1` (the 2026-07-22 default backfill, hash unchanged since).
 **Lisa Marks (id 5)** has a real password set in an early session; it's bcrypt and not
 recoverable. Neither matters for smoke tests, which set `auth_token` directly. §10 updated.
+
+---
+
+## 27. The rotation - the four-tier ranker is gone (2026-09-04)
+
+The biggest change to how the app decides anything since the route planner
+was built. Full design: **`rotation-spec.md`** at the repo root; that document
+is the reference and this section is the orientation.
+
+### Why
+
+An audit on 2026-09-03 against the live book (268 places, 201 people, 75
+referrals, **zero** visits ever logged) found the ranker was a survey engine
+rather than a sales rotation:
+
+- 265 of 268 places sat in the EXPLORATION tier, which outranked MAINTENANCE
+  by construction. Nobody has pre-qualified anything, so `confidence` is
+  `unknown` almost everywhere.
+- Simulated: pre-qualify and visit all 22 all-stars, re-rank 8 days later.
+  They landed at queue position **244**, behind 243 unexplored places, until
+  they hit 2x cadence - at which point all 22 jumped into ENDANGERED
+  together. A 14-day sawtooth in place of the 7-day cadence Settings
+  promised.
+- A never-visited place had `Infinity` urgency. 246 places qualified.
+
+Bede's goal is the traditional one: service accounts on a schedule, prospect
+with what is left over, let the app say what to do today. The tiers could not
+express it.
+
+### The model
+
+Three bands, lexicographic, in `services/schedulingEngine.js`:
+
+| Band | Membership | Ordered by |
+| --- | --- | --- |
+| **0 Promise** | a commitment whose date has come | most overdue promise first |
+| **1 Due** | overdue ratio >= 1 | **shortest cadence first**, then most overdue |
+| **2 Fill** | not yet due | soonest-due first |
+
+Band 1's ordering is Bede's explicit call: a Weekly place at 1.1x goes before
+an Every-3-weeks place at 2.8x. **Cadence is the unit of importance**; the
+overdue ratio only orders places that share one.
+
+**The anchor** (`standing()`) is what killed `Infinity`: a place nobody has
+visited counts as last visited on the day it entered the book
+(`places.created_at`). The 268 imported places all date from 2026-07-06, so
+every Weekly place was ~8x overdue on the day this shipped and every
+Quarterly place comes due 2026-10-04. The rotation staggers itself out of the
+arithmetic - no new column, no seeding step.
+
+**Cadence labels** (`cadenceLabel()`) are computed from the number, never
+stored: Weekly / Every 10 days / Every 2 weeks / Every 3 weeks / Monthly /
+Every 2 months / Quarterly. The tier a place is in *is* its cadence, so
+retuning `CADENCE_DAYS` renames everything automatically and a label can
+never describe a schedule the planner does not keep.
+
+**No rescue for long-cadence places.** A Quarterly place is serviced by FILL
+when a day has slack and it is nearby, and never otherwise. Bede: "if a place
+doesn't really refer, it should be almost zero priority." Do not reintroduce
+an aging or starvation guard - that was EXPLORATION's, and it is why the book
+was being surveyed instead of worked.
+
+### What went, and is not coming back
+
+`TIERS.ENDANGERED`, `TIERS.EXPLORATION`, `explorationRank()`, `capacityRank()`,
+`NEGLECT_MULTIPLIER`, `EXPLORATION_AGING_DAYS`, the `Infinity` branch,
+`places.exploration_eligible_since` (migration `20260904030000`), and
+`stampExplorationEligibility()` with every call site.
+
+Pre-qualification survives as a **visit type**, not a queue: a place whose
+capacity is `unknown` gets `pre_qualification` as its default visit type,
+exactly as before. That is now the entire residue of EXPLORATION.
+
+### Also in this change
+
+- **Zone by due weight** (`zoneByDueWeight`). A day goes to the region with
+  the most due work, each due place worth `ZONE_WEIGHT_BASE / cadence`. A due
+  promise still overrides. Was "the top-ranked candidate's region".
+- **Why and what lines** on every proposed stop, the suggestions list, and
+  the dashboard - `client/src/rotation.js`, one module so the surfaces cannot
+  drift. See `UI_SPEC.md`.
+- **Due Now** card on the dashboard, org-wide (the pool is shared), and the
+  empty-Today state now offers **Plan Today from Here** rather than reading
+  "Nothing left for today" whether or not the day had ever been planned.
+- **Referral payer class** is a real three-value field - `private_pay` / `va`
+  / `medicaid_waiver` (migration `20260904010000` remapped `PRIV`->private,
+  `MW`+**`Med.`**->waiver; "Med." is waiver, Bede confirmed). A place whose
+  trailing-year referrals are mostly private pay moves up one capacity row in
+  the ranker, the same lift a Key account gets. Capacity itself stays a pure
+  count - **quality changes how often we go, never what the place is said to
+  send.**
+- **`places.is_internal`** (migration `20260904000000`), set on Guardian
+  Angels. Never proposed, never in Top Referrers, never feeds the capacity
+  floor or the payer bump; referrals still tracked, and the dashboard splits
+  recent ones into partner vs call-in.
+- **all-star -> Key account** (migration `20260904020000`), target 25 -> **6**.
+  Same one-row bump. The 22 places still flagged are Bede's to prune by hand.
+- **Required pre-qualification answer.** Completing a pre-qualification visit
+  at an undeclared place needs Yes+rate, No, or **"Couldn't ask"**. Enforced
+  both in `VisitLogModal` and in `routes/visits.js`.
+
+### Watch out for
+
+- **`explain` is recomputed at view time, never stored.** A draft stop's
+  standing is computed against *that day's* date, not today.
+- **The Top Referrers value expression is two functions** - one with `desc`
+  for ORDER BY, one without for the SELECT alias. Sharing one string put the
+  lowest-value partner at the top of the leaderboard; `dashboard.test.js`
+  pins it now.
+- **The payer mix reads `referrals.place_id`** (the snapshot), like the
+  capacity floor - not the current roster, like `referralMetrics`. The two
+  attributions are deliberately different; see §18's note.
+- `bumpCapacityLevel` takes `{ keyAccount, privatePay }` now. It still
+  accepts a bare boolean as the key-account flag for any caller not yet
+  updated.
+
+### Verification
+
+749 tests pass. Client build clean, no console errors. Verified in a real
+browser as Lisa Marks against the live book, and by
+`node src/scripts/rotation-compare.js`, which prints the old and new
+five-day proposals side by side - keep it: it is how you check a future
+ranking change against reality rather than against a fixture.
+
+Measured the day it shipped: 47 places due (22 Weekly, 1 Every 2 weeks, 24
+Every 3 weeks), 218 not yet, day one Southeast Lincoln with 9 stops in
+3h51m of a 4h budget. Week one looks much like the old ranker's - the top of
+the book is the same places either way. The difference starts in week two,
+when those places come back on cadence instead of falling to position 244.

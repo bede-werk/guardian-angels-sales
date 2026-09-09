@@ -6,12 +6,12 @@ const knex = require('../db/knex');
 const { regionForPlace } = require('../services/priority');
 const { geocodeAddress } = require('../services/geocoding');
 const { validatePhone } = require('../services/phone');
-const { referralMetricsByPersonId, referralMetricsByPlaceId, metricsFor, EMPTY_METRICS } = require('../services/referralMetrics');
+const { referralMetricsByPersonId, referralMetricsByPlaceId, metricsFor, EMPTY_METRICS, payerMixByPlaceId, payerMixFor } = require('../services/referralMetrics');
 const { compareDatesAsc } = require('../services/sortHelpers');
 const { computeRelationshipForPlaces, relationshipFor, LEVELS: RELATIONSHIP_LEVELS } = require('../services/relationship');
 const { attachEncounters } = require('../services/visitEncounters');
 const { crossRepVisitsByPlace, attachCrossRepFloorWarnings } = require('../services/crossRepFloorWarning');
-const { computeCapacityForPlace, computeCapacityForPlaces, stampExplorationEligibility, latestObservationsByPlace } = require('../services/capacity');
+const { computeCapacityForPlace, computeCapacityForPlaces, latestObservationsByPlace } = require('../services/capacity');
 const { orgToday } = require('../services/orgDate');
 const { skipSweepMiddleware } = require('../services/visitLifecycle');
 const { createCommitment, rescheduleCommitment, waiveCommitment, deleteCommitment, attachCommitmentsMade } = require('../services/placeCommitments');
@@ -44,14 +44,14 @@ function compareByPlaceName(a, b) {
   return String(a.name || '').toLowerCase().localeCompare(String(b.name || '').toLowerCase());
 }
 
-// The default directory order: all-stars first as one group above the whole
+// The default directory order: key accounts first as one group above the whole
 // list, then capacity level high -> low, alphabetical within each group.
-// All-stars sit above every tier rather than at the top of their own tier
-// because the flag is orthogonal to the level (a low-capacity all-star is
+// Key accounts sit above every tier rather than at the top of their own tier
+// because the flag is orthogonal to the level (a low-capacity key account is
 // the whole point of it, see the EDITABLE comment below) - burying one in
 // the Low group is exactly what pinning them is meant to prevent.
 function compareByDefault(a, b) {
-  if (!!a.is_all_star !== !!b.is_all_star) return a.is_all_star ? -1 : 1;
+  if (!!a.is_key_account !== !!b.is_key_account) return a.is_key_account ? -1 : 1;
   const byCapacity = capacityRank(a.capacity_level) - capacityRank(b.capacity_level);
   if (byCapacity !== 0) return byCapacity;
   return compareByPlaceName(a, b);
@@ -178,11 +178,11 @@ function doNotVisitUntilError(v) {
 // tie-break. Both columns were dropped outright in 20260825000000. See
 // services/priority.js's header for the full reasoning.
 //
-// is_all_star (2026-08-24) is a plain boolean passthrough - the soft target in
-// config/scheduling.js's ALL_STAR_TARGET is surfaced to the client as a live
+// is_key_account (2026-08-24) is a plain boolean passthrough - the soft target in
+// config/scheduling.js's KEY_ACCOUNT_TARGET is surfaced to the client as a live
 // count (see /meta/filters below) and warned about there, deliberately NOT
 // enforced here. Bede's call: past the target it warns and lets it through.
-const EDITABLE = ['name', 'category', 'capacity_seed', 'is_all_star', 'refers_to_homecare', 'address', 'city', 'state', 'zip', 'phone', 'notes', 'do_not_visit', 'do_not_visit_until'];
+const EDITABLE = ['name', 'category', 'capacity_seed', 'is_key_account', 'is_internal', 'refers_to_homecare', 'address', 'city', 'state', 'zip', 'phone', 'notes', 'do_not_visit', 'do_not_visit_until'];
 
 // relationship_level_override is the manual "I know this one, trust me over
 // the math" escape hatch on the otherwise-computed relationship level (see
@@ -257,7 +257,7 @@ function monthlyReferralsError(v) {
 // or manually from the UI).
 router.post('/', async (req, res, next) => {
   try {
-    const { name, category, capacity_seed, is_all_star, address, city, state, zip, phone, confirm_address } = req.body;
+    const { name, category, capacity_seed, is_key_account, address, city, state, zip, phone, confirm_address } = req.body;
     if (!name || !String(name).trim()) return res.status(400).json({ error: 'name is required' });
     const phoneError = validatePhone(phone);
     if (phoneError) return res.status(400).json({ error: phoneError });
@@ -277,17 +277,13 @@ router.post('/', async (req, res, next) => {
       category: category || null,
       capacity_seed: rated ? Number(capacity_seed) : null,
       capacity_seeded_at: rated ? orgToday() : null,
-      is_all_star: !!is_all_star,
+      is_key_account: !!is_key_account,
       address: address || null,
       city: city || null,
       state: state || 'NE',
       zip: zip || null,
       phone: phone || null,
       region: regionForPlace({ city, zip }),
-      // Never pre-qualified yet - eligible for EXPLORATION from day one. See
-      // the migration that added this column for why it's stamped
-      // explicitly here rather than left to a schema-level default.
-      exploration_eligible_since: orgToday(),
     };
     let coords = null;
     if (address || city || zip) {
@@ -323,14 +319,14 @@ router.post('/', async (req, res, next) => {
 // and its four call sites spread the row directly.)
 
 // GET /api/places - searchable / filterable list with last-visit + contact info.
-// Query params: search, category, tier, region, sort (all-stars then
+// Query params: search, category, tier, region, sort (key accounts then
 // capacity level, A-Z within each [default] | name_asc |
 // last_visited_desc | last_visited_asc | my_last_visited_desc |
 // my_last_visited_asc | referrals_desc | referrals_asc | last_referral_desc |
 // last_referral_asc).
 router.get('/', async (req, res, next) => {
   try {
-    const { search, category, capacity, allStar, unrated, region, sort } = req.query;
+    const { search, category, capacity, keyAccount, unrated, region, sort } = req.query;
 
     // Subquery: last *completed* visit per place. A visit that's only planned
     // (on today's route but not yet done) must not count as a real visit.
@@ -379,11 +375,11 @@ router.get('/', async (req, res, next) => {
     // marker - see the PATCH handler, which stamps it even when a rep
     // re-confirms the same value.
     if (unrated === '1') query.whereNull('p.capacity_seeded_at');
-    // Its own param rather than a fourth value on `capacity`: an all-star is
-    // orthogonal to the level, not another level (a low-capacity all-star is
+    // Its own param rather than a fourth value on `capacity`: a key account is
+    // orthogonal to the level, not another level (a low-capacity key account is
     // the whole point of the flag). The Places filter bar folds both into one
     // dropdown for the user - see Places.jsx - but they stay separate here.
-    if (allStar === '1') query.where('p.is_all_star', true);
+    if (keyAccount === '1') query.where('p.is_key_account', true);
 
     // Just a deterministic base - sortPlaces() below decides the order the
     // directory actually renders in, and needs a stable starting point for
@@ -462,7 +458,7 @@ router.get('/', async (req, res, next) => {
     // 'not_qualified' is a value the capacity_level scale cannot express (it
     // is the absence of a level, not one of them), so it is matched here
     // rather than added to filters.capacityLevels - see Places.jsx, which
-    // renders it below a separator for the same reason the all-star option
+    // renders it below a separator for the same reason the key account option
     // sits there. Without it there is no way to audit what has been
     // disqualified, and 77 churches could quietly leave the book unreviewed.
     if (capacity === 'not_qualified') decorated = decorated.filter((p) => p.capacity_qualified === false);
@@ -524,7 +520,7 @@ router.get('/check-duplicate', async (req, res, next) => {
 //
 // A null/'' seed CLEARS a place's rating (back to the category guess) rather
 // than being rejected, same as the single-place PATCH. Each entry may carry
-// `seed`, `is_all_star`, or both; an absent key leaves that field untouched,
+// `seed`, `is_key_account`, or both; an absent key leaves that field untouched,
 // so starring a place doesn't silently re-stamp its rating date.
 //
 // Re-runnable by design. Re-rating a place overwrites its value and re-stamps
@@ -554,7 +550,7 @@ router.post('/rate-capacity', async (req, res, next) => {
         update.capacity_seed = clearing ? null : Number(entry.seed);
         update.capacity_seeded_at = clearing ? null : orgToday();
       }
-      if ('is_all_star' in entry) update.is_all_star = !!entry.is_all_star;
+      if ('is_key_account' in entry) update.is_key_account = !!entry.is_key_account;
       // The `Never` choice on the rating screen. Sent as its own key rather
       // than inferred from a seed of 0, because `occasional` is ALSO 0 - "a
       // few a year" and "not at all" are the same integer and only this field
@@ -571,7 +567,7 @@ router.post('/rate-capacity', async (req, res, next) => {
       }
 
       if (!Object.keys(update).length) {
-        return res.status(400).json({ error: `place ${placeId}: entry changes nothing - send seed, is_all_star, refers_to_homecare, or any combination` });
+        return res.status(400).json({ error: `place ${placeId}: entry changes nothing - send seed, is_key_account, refers_to_homecare, or any combination` });
       }
       writes.push({ id: placeId, update });
     }
@@ -612,11 +608,11 @@ router.post('/rate-capacity', async (req, res, next) => {
 // show which bucket a choice lands in instead of hardcoding it.
 router.get('/meta/filters', async (req, res, next) => {
   try {
-    const [categories, allCategories, regions, allStarRow] = await Promise.all([
+    const [categories, allCategories, regions, keyAccountRow] = await Promise.all([
       knex('places').distinct('category').whereNotNull('category').orderBy('category').pluck('category'),
       knex('categories').orderBy('name').pluck('name'),
       knex('places').distinct('region').whereNotNull('region').orderBy('region').pluck('region'),
-      knex('places').where({ is_all_star: true }).count({ n: '*' }).first(),
+      knex('places').where({ is_key_account: true }).count({ n: '*' }).first(),
     ]);
     res.json({
       categories,
@@ -625,12 +621,12 @@ router.get('/meta/filters', async (req, res, next) => {
       capacityLevels: CAPACITY_LEVELS,
       seedChoices: schedulingConfig.CAPACITY_SEED_VALUES,
       capacityThresholds: schedulingConfig.CAPACITY_THRESHOLDS,
-      // The all-star scarcity pair. The count is what keeps this flag from
+      // The key account scarcity pair. The count is what keeps this flag from
       // drifting into meaninglessness the way ⭐ Priority did - it has to be
       // visible wherever the flag is set, so it ships alongside the target
       // rather than being something each screen counts for itself.
-      allStarCount: Number(allStarRow.n) || 0,
-      allStarTarget: schedulingConfig.ALL_STAR_TARGET,
+      keyAccountCount: Number(keyAccountRow.n) || 0,
+      keyAccountTarget: schedulingConfig.KEY_ACCOUNT_TARGET,
     });
   } catch (err) {
     next(err);
@@ -705,6 +701,11 @@ router.get('/:id', async (req, res, next) => {
     // (who already has referrals on their record) is added.
     const peopleIds = people.map((p) => p.id);
     const metricsByPerson = await referralMetricsByPersonId(knex, peopleIds);
+    // Payer mix (rotation-spec.md §3.7) is by the referral's own place
+    // snapshot, not the current roster - the same attribution capacity's
+    // measured floor uses, and the same one the ranker's private-pay bump
+    // reads, so the panel and the cadence can never disagree.
+    const mixByPlace = await payerMixByPlaceId(knex, [place.id], orgToday());
 
     const peopleWithMetrics = people.map((c) => ({
       ...c,
@@ -773,6 +774,7 @@ router.get('/:id', async (req, res, next) => {
       upcoming_visits: upcomingVisits,
       people: peopleWithMetrics,
       referral_metrics: referralMetrics,
+      payer_mix: payerMixFor(mixByPlace, place.id),
       relationship: relationshipFor(relationshipByPlace, place.id),
       capacity,
       capacity_observations: capacityObservations,
@@ -952,9 +954,6 @@ router.post('/:id/capacity-observations', async (req, res, next) => {
       })
       .returning('id');
     const observationId = knex.extractId(row);
-    // Stamps places.exploration_eligible_since to the date THIS observation
-    // goes stale - see capacity.js's stampExplorationEligibility for why.
-    await stampExplorationEligibility(knex, id, observedAt, schedulingConfig);
     const observation = await knex('capacity_observations').where({ id: observationId }).first();
     res.status(201).json(observation);
   } catch (err) {
@@ -963,13 +962,10 @@ router.post('/:id/capacity-observations', async (req, res, next) => {
 });
 
 // DELETE /api/places/:id/capacity-observations/:observationId - undo a
-// mis-entered row (fat-fingered number, wrong place). Deliberately does NOT
-// touch places.exploration_eligible_since even if this was the observation
-// that stamped it - that value is a one-way "stamp on write, never
-// re-derive" clock (see capacity.js's stampExplorationEligibility and the
-// migration that added the column), so the worst case here is the place
-// waits a little longer than ideal before re-entering EXPLORATION, never a
-// false-urgent flag from a phantom row.
+// mis-entered row (fat-fingered number, wrong place). Deleting the newest
+// observation makes the place read 'unknown' again on the next computation,
+// which is the honest answer - and, under the rotation, costs it nothing but
+// its next visit being a pre-qualification again.
 router.delete('/:id/capacity-observations/:observationId', async (req, res, next) => {
   try {
     const id = Number(req.params.id);
@@ -979,16 +975,6 @@ router.delete('/:id/capacity-observations/:observationId', async (req, res, next
     if (!existing) return res.status(404).json({ error: 'Observation not found' });
 
     await knex('capacity_observations').where({ id: observationId }).del();
-
-    // The deleted observation's own write stamped exploration_eligible_since
-    // up to CAPACITY_STALE_DAYS out (see capacity.js's stampExplorationEligibility) -
-    // left alone, a mis-entered observation deleted right after would freeze
-    // this place out of EXPLORATION's aging/starvation-guard credit until
-    // that stale future date. Re-stamp from whatever observation is now the
-    // newest remaining one, or back to today if none remain.
-    const remaining = await latestObservationsByPlace(knex, [id], orgToday());
-    const newest = remaining.get(id);
-    await stampExplorationEligibility(knex, id, newest ? newest.observedAt : orgToday(), schedulingConfig);
 
     res.status(204).end();
   } catch (err) {

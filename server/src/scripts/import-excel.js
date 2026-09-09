@@ -151,14 +151,11 @@ async function importPlaces(file) {
         await trx('places').where({ id: existing.id }).update(p);
         updated += 1;
       } else {
-        // A brand-new place is eligible for EXPLORATION immediately - same
-        // stamp POST /api/places writes (routes/places.js). Only on INSERT:
-        // an existing row may already carry a real eligible_since (e.g. a
-        // future date from a capacity observation) that a re-import must not
-        // clobber. Without this, every seeded place has it NULL and the route
-        // planner's daysSince(exploration_eligible_since) throws on first
-        // generate - see services/schedulingEngine.js.
-        await trx('places').insert({ ...p, exploration_eligible_since: orgToday() });
+        // created_at (defaulted by the schema) is what the rotation anchors
+        // a never-visited place on - see schedulingEngine.js's standing() -
+        // so an imported place comes due on its own cadence from the day it
+        // lands, with nothing extra to stamp.
+        await trx('places').insert(p);
         inserted += 1;
       }
     }

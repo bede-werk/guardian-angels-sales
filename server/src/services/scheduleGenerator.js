@@ -40,7 +40,7 @@ function defaultVisitTypeForCapacity({ level, confidence, visitTypesConfig = def
 // Shapes a ranked candidate into packTimeBlock's stop input. Keeps the
 // fields needed to read/identify the draft; packTimeBlock spreads these
 // through untouched into its output.
-function toPackableStop({ place, capacityLevel, capacityConfidence }) {
+function toPackableStop({ place, capacityLevel, capacityConfidence, explain = null }) {
   return {
     place_id: place.id,
     place_name: place.name,
@@ -51,6 +51,10 @@ function toPackableStop({ place, capacityLevel, capacityConfidence }) {
       level: capacityLevel,
       confidence: capacityConfidence,
     }),
+    // The why behind the rank (rotation-spec.md §3.9) - attached by
+    // rankCandidates, carried through packing untouched so the draft view
+    // and the dashboard never recompute it.
+    explain,
     // capacity_level/capacity_status/relationship_level used to be echoed
     // here straight off the place row. All three columns are gone (see
     // migration 20260825000000) and nothing ever consumed them from this
@@ -84,7 +88,7 @@ function toPackableStop({ place, capacityLevel, capacityConfidence }) {
 async function fillDayFromZone({ candidates, zone, homeBase, budgetMinutes, driveConfig, visitTypesConfig, optimizeRoute, routeOptimizerConfig }) {
   const inZone = candidates.filter((c) => c.place.region === zone);
   const pool = inZone.map(toPackableStop);
-  const commitmentStops = inZone.filter((c) => c.rankKey?.[0] === TIERS.COMMITMENT).map(toPackableStop);
+  const commitmentStops = inZone.filter((c) => c.rankKey?.[0] === TIERS.PROMISE).map(toPackableStop);
 
   let result;
   if (optimizeRoute) {
@@ -112,23 +116,57 @@ async function fillDayFromZone({ candidates, zone, homeBase, budgetMinutes, driv
   return { ...result, droppedCommitments };
 }
 
-// The ordered, deduplicated list of regions a day's ranked-and-eligible
-// candidates span - rank order decides the sequence, first-encountered wins
-// the dedupe. Index 0 is exactly the region fillDayFromZone's caller would
-// pick by default (ranked[0].place.region), so this is the "menu" the
-// "Somewhere else" dropdown offers (see scheduleDraft.js's getDayZones).
-// Places with no region (shouldn't normally happen, but region isn't NOT
-// NULL) are skipped rather than surfacing as a confusing blank "zone".
-function orderedZones(ranked) {
-  const seen = new Set();
-  const zones = [];
-  for (const c of ranked) {
-    if (c.place.region && !seen.has(c.place.region)) {
-      seen.add(c.place.region);
-      zones.push(c.place.region);
+// ZONE BY DUE WEIGHT (rotation-spec.md §3.4). Each region's score is the sum,
+// over the DUE candidates in it, of ZONE_WEIGHT_BASE / effective cadence -
+// at the default base of 90 a due Weekly place weighs 12.9, a due
+// Every-3-weeks place 4.3, a due Quarterly place 1. A region with three
+// moderately overdue Weekly places beats one with a single very overdue
+// one, which is the point: a day should reach the most due accounts, not
+// the single most due one.
+//
+// A due PROMISE overrides the score outright: if any band-0 candidate
+// exists, the zone is the most-overdue promise's region, exactly the rule
+// the old top-candidate pick applied, so a kept promise never loses to
+// weight of numbers. And when nothing at all is due (every candidate is
+// fill), the top-ranked candidate's region wins - the soonest-due place is
+// the best available reason to go anywhere.
+//
+// Returns every region the candidates span, best first, deduplicated -
+// index 0 is the default zone, and the whole list is the "Somewhere else"
+// menu (scheduleDraft.js's getDayZones). Places with no region (region isn't
+// NOT NULL) are skipped rather than surfacing as a blank zone. Ties break
+// toward whichever region appears first in rank order, so the ordering is
+// deterministic for a deterministic ranked input.
+function orderedZones(ranked, config = defaultSchedulingConfig) {
+  const base = config.ZONE_WEIGHT_BASE ?? defaultSchedulingConfig.ZONE_WEIGHT_BASE;
+  const firstSeen = new Map(); // region -> index in rank order, for the tiebreak
+  const score = new Map();
+  for (let i = 0; i < ranked.length; i++) {
+    const c = ranked[i];
+    const region = c.place.region;
+    if (!region) continue;
+    if (!firstSeen.has(region)) firstSeen.set(region, i);
+    if (c.rankKey?.[0] === TIERS.DUE) {
+      const cadence = c.explain?.cadenceDays ?? -(c.rankKey[1]); // rankKey carries -cadence at index 1 for band 1
+      score.set(region, (score.get(region) || 0) + base / cadence);
     }
   }
+  const promise = ranked.find((c) => c.rankKey?.[0] === TIERS.PROMISE && c.place.region);
+  const zones = [...firstSeen.keys()].sort((a, b) => {
+    const diff = (score.get(b) || 0) - (score.get(a) || 0);
+    return diff !== 0 ? diff : firstSeen.get(a) - firstSeen.get(b);
+  });
+  if (promise) {
+    // Move the promise's region to the front, keep the rest in score order.
+    return [promise.place.region, ...zones.filter((z) => z !== promise.place.region)];
+  }
   return zones;
+}
+
+// The region a day goes to when the rep has not picked one (rotation-spec.md
+// §3.4) - orderedZones' first entry, or null when nothing is eligible.
+function zoneByDueWeight(ranked, config) {
+  return orderedZones(ranked, config)[0] ?? null;
 }
 
 // Every commitment-tier candidate that ISN'T going to be visited today
@@ -147,7 +185,7 @@ function orderedZones(ranked) {
 // zone, this is region !== zone), so no dedupe is needed.
 function outOfZoneCommitments(ranked, zone) {
   return ranked
-    .filter((c) => c.rankKey?.[0] === TIERS.COMMITMENT && c.place.region !== zone)
+    .filter((c) => c.rankKey?.[0] === TIERS.PROMISE && c.place.region !== zone)
     .map(toPackableStop);
 }
 
@@ -244,8 +282,8 @@ function pickZoneForDay({ explicitZone, algorithmZone }) {
 // specifically is excluded on day 3 without needing to be excluded on day 1
 // too (see scheduleDraft.js's generateAndPersistDraft for why this used to
 // be computed once against generation-day and missed exactly this case).
-// Picks a zone (zoneOverrides[date] if given, else the region of the
-// top-ranked remaining candidate), packs it via fillDayFromZone (using that
+// Picks a zone (zoneOverrides[date] if given, else the region with the most
+// due weight - see orderedZones), packs it via fillDayFromZone (using that
 // day's own hoursPerDay budget), then removes every PACKED place from the
 // pool before the next day - candidates merely considered (wrong zone, or
 // excluded by budget truncation) remain available for a later day.
@@ -293,7 +331,7 @@ async function generateDraft({ candidates, days, homeBase, zoneOverrides = {}, c
       continue;
     }
 
-    const zone = pickZoneForDay({ explicitZone: zoneOverrides[date] ?? null, algorithmZone: ranked[0].place.region });
+    const zone = pickZoneForDay({ explicitZone: zoneOverrides[date] ?? null, algorithmZone: zoneByDueWeight(ranked, schedulingConfig) });
     const { stops, totalMinutes, remainingMinutes, droppedCommitments } = await fillDayFromZone({
       candidates: ranked,
       zone,
@@ -319,6 +357,7 @@ module.exports = {
   defaultVisitTypeForCapacity,
   fillDayFromZone,
   orderedZones,
+  zoneByDueWeight,
   outOfZoneCommitments,
   pickZoneForDay,
   generateDraft,

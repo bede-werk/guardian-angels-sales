@@ -269,10 +269,37 @@ label.field { display: block; font-size: 12px; color: var(--muted); margin-botto
   text-decoration: line-through;
   text-decoration-thickness: 1px;
 }
-/* All-star (places.is_all_star) - mauve, the app's "pay attention" colour.
+/* Key account (places.is_key_account) - mauve, the app's "pay attention" colour.
    Distinct from the cap-* family on purpose: it is not a capacity level, it
    is the flag that overrides one. */
-.badge.all-star { background: var(--mauve-tint-1); color: var(--mauve); }
+.badge.key-account { background: var(--mauve-tint-1); color: var(--mauve); }
+
+/* Rotation band (DueChip) - which band of the rotation put a stop on the day.
+   Promise shares the commitment badge's blue; Due is the teal every good
+   state uses; Nearby (fill) is neutral. */
+.badge.due-promise { background: var(--blue-tint-3); color: var(--blue-dark); }
+.badge.due-due { background: var(--teal-tint-2); color: var(--teal-dark); }
+.badge.due-fill { background: var(--grey-tint-1); color: var(--muted); }
+
+/* Payer mix bar (ui/PayerMix.jsx) - private pay is the value end of the
+   scale and takes the strongest colour, waiver the faintest. */
+.payer-mix { margin-top: 4px; }
+.payer-mix.compact .payer-bar { height: 4px; }
+.payer-bar { display: flex; height: 6px; border-radius: 999px; overflow: hidden; background: var(--grey-tint-1); }
+.payer-bar span { display: block; height: 100%; }
+.payer-bar .payer-private { background: var(--teal); }
+.payer-bar .payer-va { background: var(--blue-tint-6); }
+.payer-bar .payer-waiver { background: var(--grey-tint-3); }
+.payer-counts { margin-top: 2px; }
+
+/* The why and what lines under a proposed stop / a Due Now row. */
+.rotation-why { font-size: 12px; color: var(--grey-dark); margin-top: 3px; }
+/* Due Now rows carry three lines each (name+chips, why, what), so they need
+   real separation - without it the list reads as one wall of text. */
+.dash-due-list li { padding: 8px 0; border-bottom: 1px solid var(--border); }
+.dash-due-list li:last-child { border-bottom: none; }
+.rotation-what { font-size: 12px; color: var(--blue-dark); margin-top: 1px; }
+.rotation-what::before { content: '→ '; color: var(--muted); }
 /* A place holding a rating that matches no current choice, because the
    Settings values were retuned after it was rated - see capacityRatingKey. */
 .badge.rate-unknown { background: var(--mauve-tint-1); color: var(--mauve); }

@@ -38,31 +38,8 @@ function addDays(dateStr, n) {
   return new Date(Date.UTC(y, m - 1, d) + n * 86400000).toISOString().slice(0, 10);
 }
 
-// A DB timestamp (string or Date, depending on driver - better-sqlite3 vs
-// pg) reduced to a plain 'YYYY-MM-DD' date string, matching every other date
-// field in this service.
-//
-// better-sqlite3 hands back a knex.fn.now()-defaulted timestamp column
-// (places.created_at, the only caller today - see measuredFloorByPlace) as a
-// raw 'YYYY-MM-DD HH:MM:SS' string with no timezone marker - it's UTC, but
-// nothing says so, and a bare `new Date(thatString)` parses it as LOCAL
-// time. That's not a theoretical risk on whatever machine actually runs
-// this: a place created at 21:12 Central becomes 02:12 the next UTC day,
-// and .toISOString().slice(0,10) hands back tomorrow's date - which is
-// exactly the anchorDate the exposure-days gate below compares against
-// asOf. Detecting that shape and treating it as the UTC instant it already
-// is fixes it; anything else (an ISO string with its own timezone marker, a
-// real Date from a driver that returns one) is safe to hand to `new Date`
-// as-is. Same bug class as staleAddress.js's toEpoch (checkpoint 3's
-// backfillQueue.js before that) - kept local here rather than sharing that
-// helper: whether to consolidate these is an open architectural question,
-// not something to settle as a side effect of this one fix.
-function toDateOnly(value) {
-  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(value)) {
-    return new Date(`${value.replace(' ', 'T')}Z`).toISOString().slice(0, 10);
-  }
-  return new Date(value).toISOString().slice(0, 10);
-}
+// toDateOnly moved to services/dateOnly.js 2026-09-04 (see that file's header).
+const { toDateOnly } = require('./dateOnly');
 
 // --- Pure bucketing / seeding ----------------------------------------------
 
@@ -249,30 +226,11 @@ function computeCapacityPure({ declared, seed, measuredFloor, overrideLevel, ref
   };
 }
 
-// --- EXPLORATION tier eligibility stamp (spec §8.2, step 7) ---------------
-//
-// places.exploration_eligible_since holds the date this place next becomes
-// eligible for the EXPLORATION tier - see the migration that added it for
-// why this is a real, explicitly-stamped column rather than a `?? created_at`
-// fallback computed at read time. A fresh declared observation means this
-// place will next become eligible once THAT observation goes stale, so the
-// value is knowable (and stamped) the moment the observation is written -
-// never derived later, so a future CAPACITY_STALE_DAYS retune doesn't
-// retroactively reshuffle every place already waiting in EXPLORATION.
-
-// Pure: the actual date math, unit-testable without a DB.
-function nextExplorationEligibleSince(observedAt, config) {
-  return addDays(observedAt, config.CAPACITY_STALE_DAYS);
-}
-
-// Impure: called by every capacity_observations write site (POST
-// /:id/capacity-observations, routes/visits.js's maybeCapturePreQualification)
-// immediately after inserting the observation row.
-async function stampExplorationEligibility(knex, placeId, observedAt, config = defaultConfig) {
-  await knex('places').where({ id: placeId }).update({
-    exploration_eligible_since: nextExplorationEligibleSince(observedAt, config),
-  });
-}
+// The EXPLORATION tier's eligibility stamp (nextExplorationEligibleSince /
+// stampExplorationEligibility, and the places.exploration_eligible_since
+// column behind them) lived here until 2026-09-04. The rotation has no tier
+// for "not pre-qualified yet" to wait in, so there is nothing left to age
+// out of - see rotation-spec.md §3.3 and migration 20260904030000.
 
 // --- Bulk DB paths -----------------------------------------------------
 //
@@ -345,8 +303,11 @@ async function measuredFloorByPlace(knex, placeIds, asOf, config) {
   const out = new Map();
   if (!placeIds.length) return out;
 
-  const places = await knex('places').whereIn('id', placeIds).select('id', 'created_at');
+  const places = await knex('places').whereIn('id', placeIds).select('id', 'created_at', 'is_internal');
   const createdAtByPlace = new Map(places.map((p) => [p.id, toDateOnly(p.created_at)]));
+  // Our own office's call-ins are not evidence of anyone's referral
+  // capacity (rotation-spec.md §3.8) - an internal place never gets a floor.
+  const internal = new Set(places.filter((p) => p.is_internal).map((p) => p.id));
 
   const rows = await knex('referrals').whereIn('place_id', placeIds).where('referral_date', '<=', asOf).select('place_id', 'referral_date');
 
@@ -359,13 +320,26 @@ async function measuredFloorByPlace(knex, placeIds, asOf, config) {
   const windowStart = addDays(asOf, -365); // exclusive lower bound - spec's (asOf-365d, asOf]
 
   for (const placeId of placeIds) {
+    if (internal.has(placeId)) continue;
     const dates = datesByPlace.get(placeId);
     if (!dates || dates.length === 0) continue; // no referrals ever -> not in map -> null
 
     const windowCount = dates.filter((d) => d > windowStart).length;
     const firstReferralDate = dates.reduce((min, d) => (d < min ? d : min), dates[0]);
     const createdAt = createdAtByPlace.get(placeId);
-    const anchorDate = firstReferralDate > createdAt ? firstReferralDate : createdAt; // later of the two, per spec
+    // EARLIER of the two (spec §6.2, corrected 2026-09-03 - it originally said
+    // the LATER). Exposure is "how long have we been observing this place",
+    // and the earliest evidence of observation wins: the place row, or a
+    // referral logged before the row existed. That second case is not
+    // hypothetical - the whole book was imported on 2026-07-06 with referral
+    // history back to 2019, and under the later-of rule every place read as
+    // ~60 days of exposure, so the floor was gated out for the entire book
+    // until 2027 no matter how much a place had actually sent (Bridge to
+    // Better Living: 8 in the trailing year, still "~0/month"). The window
+    // count below is still bounded to the trailing 365 days and exposure is
+    // still capped at 365, so an old first referral cannot inflate the rate -
+    // it can only stop the gate from hiding real throughput.
+    const anchorDate = firstReferralDate < createdAt ? firstReferralDate : createdAt;
     const exposureDays = Math.min(365, daysSince(anchorDate, asOf));
 
     if (exposureDays < config.MEASURED_MIN_EXPOSURE_DAYS || windowCount < config.MEASURED_MIN_REFERRAL_COUNT) continue; // gated out -> null
@@ -457,12 +431,10 @@ module.exports = {
   bucketForMonthlyReferrals,
   categorySeedLevel,
   computeCapacityPure,
-  nextExplorationEligibleSince,
   // bulk DB
   latestObservationsByPlace,
   measuredFloorByPlace,
   computeCapacityForPlaces,
   computeCapacityForPlace,
   attachCapacityLevel,
-  stampExplorationEligibility,
 };

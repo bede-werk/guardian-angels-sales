@@ -52,7 +52,8 @@ export default function PlaceModal({ place, categories = [], onClose, onSaved, o
     // answer - the place falls back to the category guess - and is the
     // default for a new place rather than assuming the lowest rating.
     capacity_rating: capacityRatingKey(place?.capacity_seed, seedChoices, place?.refers_to_homecare) || '',
-    is_all_star: !!place?.is_all_star,
+    is_key_account: !!place?.is_key_account,
+    is_internal: !!place?.is_internal,
     address: place?.address || '',
     city: place?.city || '',
     state: place?.state || 'NE',
@@ -218,17 +219,30 @@ export default function PlaceModal({ place, categories = [], onClose, onSaved, o
 
           {/* No count shown here on purpose - this form edits ONE place and
               has no view of the book. The scarcity counter lives on the Rate
-              capacity screen, which is where all-stars are actually managed
+              capacity screen, which is where key accounts are actually managed
               against each other. */}
-          <label className="tiny" htmlFor={`${uid}-all-star`} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <label className="tiny" htmlFor={`${uid}-key account`} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <input
-              id={`${uid}-all-star`}
+              id={`${uid}-key account`}
               type="checkbox"
               style={{ width: 'auto' }}
-              checked={form.is_all_star}
-              onChange={() => setForm((f) => ({ ...f, is_all_star: !f.is_all_star }))}
+              checked={form.is_key_account}
+              onChange={() => setForm((f) => ({ ...f, is_key_account: !f.is_key_account }))}
             />
-            ★ All-star (one of the places that matters most)
+            ★ Key account (one of the few we are betting on)
+          </label>
+
+          {/* rotation-spec.md §3.8. Not a judgment about the place, so it
+              sits apart from the rating fields: it says "this is us". */}
+          <label className="tiny" htmlFor={`${uid}-internal`} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <input
+              id={`${uid}-internal`}
+              type="checkbox"
+              style={{ width: 'auto' }}
+              checked={form.is_internal}
+              onChange={() => setForm((f) => ({ ...f, is_internal: !f.is_internal }))}
+            />
+            Our own office. Never proposed, never scored.
           </label>
 
           <div>

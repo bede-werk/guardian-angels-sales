@@ -10,7 +10,7 @@ const { attachEncounters } = require('../services/visitEncounters');
 const { crossRepVisitsByPlace, findCrossRepFloorWarning, attachCrossRepFloorWarnings } = require('../services/crossRepFloorWarning');
 const { detectConflicts } = require('../services/conflictDetection');
 const { doNotVisitFinding } = require('../services/doNotVisit');
-const { computeCapacityForPlace, attachCapacityLevel, stampExplorationEligibility } = require('../services/capacity');
+const { computeCapacityForPlace, attachCapacityLevel } = require('../services/capacity');
 const {
   createCommitment,
   fulfillCommitment,
@@ -127,6 +127,25 @@ function snapshotFromPerson(person) {
 // attributes the observation to whichever named contact was met, when there
 // is one; a staff/receptionist/nobody-only trip leaves person_id null rather
 // than guessing.
+// rotation-spec.md §3.5: completing a PRE-QUALIFICATION visit at a place
+// whose capacity is still unknown requires one of three answers - yes with
+// a rate (capacity_refers_to_homecare: true + capacity_monthly_referrals),
+// no (capacity_refers_to_homecare: false), or "couldn't ask"
+// (capacity_could_not_ask: true, which writes nothing and lets the visit
+// count). Skipping the question used to leave the place at the top of the
+// old exploration tier six days later; under the rotation it comes back on
+// its cadence, so "couldn't ask" is safe - the requirement exists so
+// "I forgot" is never the silent default. Any other visit type, and any
+// place already declared, is untouched.
+async function preQualificationAnswerMissing({ placeId, visitType, body }) {
+  if (visitType !== 'pre_qualification' || !placeId) return null;
+  if (body.capacity_could_not_ask === true) return null;
+  if (typeof body.capacity_refers_to_homecare === 'boolean') return null;
+  const capacity = await computeCapacityForPlace(knex, placeId, { asOf: orgToday() });
+  if (!capacity || capacity.confidence !== 'unknown') return null;
+  return 'A pre-qualification visit needs an answer: do they refer to homecare? Pick Yes, No, or "Couldn\'t ask".';
+}
+
 async function maybeCapturePreQualification({ placeId, capacityMonthlyReferrals, capacityRefersToHomecare, visitId, encounters = [] }) {
   const raw = capacityMonthlyReferrals;
   const n = Number(raw);
@@ -169,10 +188,6 @@ async function maybeCapturePreQualification({ placeId, capacityMonthlyReferrals,
     person_id: namedEncounter ? namedEncounter.person_id : null,
     visit_id: visitId,
   });
-  // Stamps places.exploration_eligible_since to the date THIS observation
-  // goes stale - see capacity.js's stampExplorationEligibility for why.
-  await stampExplorationEligibility(knex, placeId, observedAt, schedulingConfig);
-
   // The step-6/7 dual-write bridge that used to sit here (writing the
   // legacy capacity_monthly_referrals/capacity_status columns alongside the
   // observation above) was removed 2026-08-07 once step 7 landed and was
@@ -661,6 +676,11 @@ router.post('/', async (req, res, next) => {
     // immediately, not left null.
     if (payload.status === 'completed') payload.completed_at = knex.fn.now();
 
+    if (payload.status === 'completed') {
+      const missing = await preQualificationAnswerMissing({ placeId: numericPlaceId, visitType: payload.visit_type, body: req.body });
+      if (missing) return res.status(400).json({ error: missing, code: 'PRE_QUAL_ANSWER_REQUIRED' });
+    }
+
     // One trip row plus its encounters, all-or-nothing: a failure partway
     // through must not leave a trip recorded with half its people on it.
     const id = await knex.transaction(async (trx) => {
@@ -841,6 +861,11 @@ router.patch('/:id', async (req, res, next) => {
     // on every subsequent edit to an already-completed visit.
     if (update.status === 'completed' && visit.status !== 'completed') {
       update.completed_at = knex.fn.now();
+    }
+
+    if (finalStatus === 'completed' && visit.place_id) {
+      const missing = await preQualificationAnswerMissing({ placeId: visit.place_id, visitType: update.visit_type ?? visit.visit_type, body: req.body });
+      if (missing) return res.status(400).json({ error: missing, code: 'PRE_QUAL_ANSWER_REQUIRED' });
     }
 
     await knex.transaction(async (trx) => {

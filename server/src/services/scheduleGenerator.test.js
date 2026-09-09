@@ -4,6 +4,7 @@ const defaultVisitTypesConfig = require('../config/visitTypes');
 const defaultRouteOptimizerConfig = require('../config/routeOptimizer');
 const { estimateDriveMinutes } = require('./driveTime');
 const { TIERS } = require('./schedulingEngine');
+const defaultSchedulingConfig = require('../config/scheduling');
 const { fillDayFromZone, generateDraft, orderedZones, outOfZoneCommitments } = require('./scheduleGenerator');
 
 // 2026-07-13 is a Monday (independently verified via day-of-year math).
@@ -45,11 +46,10 @@ function place(id, overrides = {}) {
     do_not_visit: false,
     snooze_until: null,
     capacity_seed: null,
-    // Step 7's EXPLORATION ordering reads this directly, no created_at
-    // fallback (see the migration that added it). Defaulted to TODAY here
-    // (daysWaiting = 0) so existing fixtures that don't care about aging
-    // stay meaningful unchanged.
-    exploration_eligible_since: TODAY,
+    // No created_at by default: a never-visited fixture anchors on the day
+    // being ranked (standing() in schedulingEngine.js), so it is FILL with
+    // dueIn = its full cadence, and shorter cadences sort first among
+    // them. Tests that need a never-visited place to be DUE set created_at.
     ...overrides,
   };
 }
@@ -263,7 +263,7 @@ describe('fillDayFromZone', () => {
     });
 
     test('droppedCommitments surfaces a commitment trimmed by the budget after the optimizer resequences it out', async () => {
-      const commitmentPlace = candidate(place(1, { region: 'East Lincoln', capacity_status: 'verified', capacity_level: 'low' }), { rankKey: [TIERS.COMMITMENT, 5] });
+      const commitmentPlace = candidate(place(1, { region: 'East Lincoln', capacity_status: 'verified', capacity_level: 'low' }), { rankKey: [TIERS.PROMISE, 5] });
       const otherPlace = candidate(place(2, { region: 'East Lincoln', capacity_status: 'verified', capacity_level: 'low' }));
 
       // The optimizer sequences the commitment LAST despite rank order
@@ -286,7 +286,7 @@ describe('fillDayFromZone', () => {
     });
 
     test('droppedCommitments is empty when nothing was dropped', async () => {
-      const commitmentPlace = candidate(place(1, { region: 'East Lincoln' }), { rankKey: [TIERS.COMMITMENT, 5] });
+      const commitmentPlace = candidate(place(1, { region: 'East Lincoln' }), { rankKey: [TIERS.PROMISE, 5] });
       const result = await fillDayFromZone({
         candidates: [commitmentPlace],
         zone: 'East Lincoln',
@@ -431,15 +431,43 @@ describe('fillDayFromZone', () => {
   });
 });
 
-describe('orderedZones', () => {
-  test('dedupes regions in rank order, first-encountered wins', () => {
-    const ranked = [
-      candidate(place(1, { region: 'East Lincoln' })),
-      candidate(place(2, { region: 'South Lincoln' })),
-      candidate(place(3, { region: 'East Lincoln' })),
-      candidate(place(4, { region: 'Southeast Lincoln' })),
-    ];
+describe('orderedZones - by due weight (rotation-spec.md §3.4)', () => {
+  // Hand-built rank keys: [band, -cadence, ratio, -id] for DUE, [band, -dueIn, -cadence, -id] for FILL.
+  const due = (id, region, cadence) => candidate(place(id, { region }), { rankKey: [TIERS.DUE, -cadence, 2, -id], explain: { band: 'due', cadenceDays: cadence } });
+  const fill = (id, region, dueIn) => candidate(place(id, { region }), { rankKey: [TIERS.FILL, -dueIn, -21, -id], explain: { band: 'fill', cadenceDays: 21 } });
+  const promise = (id, region) => candidate(place(id, { region }), { rankKey: [TIERS.PROMISE, 3], explain: { band: 'promise', cadenceDays: 21 } });
+
+  test('with nothing due, dedupes regions in rank order, first-encountered wins', () => {
+    const ranked = [fill(1, 'East Lincoln', 3), fill(2, 'South Lincoln', 4), fill(3, 'East Lincoln', 5), fill(4, 'Southeast Lincoln', 6)];
     assert.deepEqual(orderedZones(ranked), ['East Lincoln', 'South Lincoln', 'Southeast Lincoln']);
+  });
+
+  test('one due Weekly place (12.9) beats two due Every-3-weeks places (8.6)', () => {
+    const ranked = [due(1, 'A', 21), due(2, 'A', 21), due(3, 'B', 7)];
+    assert.equal(orderedZones(ranked)[0], 'B');
+  });
+
+  test('three due Every-3-weeks places tie one due Weekly place and break toward the top-ranked candidate\'s region', () => {
+    const ranked = [due(1, 'A', 21), due(2, 'A', 21), due(3, 'A', 21), due(4, 'B', 7)];
+    assert.equal(orderedZones(ranked)[0], 'A', 'tie at 12.86 - A appears first in rank order');
+    const reversed = [due(4, 'B', 7), due(1, 'A', 21), due(2, 'A', 21), due(3, 'A', 21)];
+    assert.equal(orderedZones(reversed)[0], 'B');
+  });
+
+  test('a due promise overrides the score', () => {
+    const ranked = [promise(1, 'C'), due(2, 'A', 7), due(3, 'A', 7), due(4, 'A', 7)];
+    assert.deepEqual(orderedZones(ranked), ['C', 'A']);
+  });
+
+  test('fill candidates never add weight, but their regions stay on the menu after the due ones', () => {
+    const ranked = [fill(1, 'A', 2), due(2, 'B', 90)];
+    assert.deepEqual(orderedZones(ranked), ['B', 'A']);
+  });
+
+  test('ZONE_WEIGHT_BASE scales every region together and never changes the winner', () => {
+    const ranked = [due(1, 'A', 21), due(2, 'A', 21), due(3, 'B', 7)];
+    assert.equal(orderedZones(ranked, { ZONE_WEIGHT_BASE: 7 })[0], 'B');
+    assert.equal(orderedZones(ranked, { ZONE_WEIGHT_BASE: 1000 })[0], 'B');
   });
 
   test('empty input yields an empty list', () => {
@@ -458,8 +486,8 @@ describe('outOfZoneCommitments', () => {
     // it only ever looks in-zone. A rep using "Somewhere else" to move from
     // zone A to zone B must still be told zone A's promise didn't get kept
     // today, not have it silently vanish because it was never considered.
-    const commitmentInA = candidate(place(1, { region: 'Zone A' }), { rankKey: [TIERS.COMMITMENT, 5] });
-    const maintenanceInB = candidate(place(2, { region: 'Zone B' }), { rankKey: [TIERS.MAINTENANCE, 0.5] });
+    const commitmentInA = candidate(place(1, { region: 'Zone A' }), { rankKey: [TIERS.PROMISE, 5] });
+    const maintenanceInB = candidate(place(2, { region: 'Zone B' }), { rankKey: [TIERS.FILL, -20, -21, -2] }); // an ordinary not-yet-due stop
 
     const result = outOfZoneCommitments([commitmentInA, maintenanceInB], 'Zone B');
 
@@ -467,12 +495,12 @@ describe('outOfZoneCommitments', () => {
   });
 
   test('a commitment IN the selected zone is not included here - fillDayFromZone\'s own droppedCommitments covers that case', () => {
-    const commitmentInB = candidate(place(1, { region: 'Zone B' }), { rankKey: [TIERS.COMMITMENT, 5] });
+    const commitmentInB = candidate(place(1, { region: 'Zone B' }), { rankKey: [TIERS.PROMISE, 5] });
     assert.deepEqual(outOfZoneCommitments([commitmentInB], 'Zone B'), []);
   });
 
   test('a non-commitment candidate in a different zone is not surfaced - only commitments count as a dropped promise', () => {
-    const maintenanceInA = candidate(place(1, { region: 'Zone A' }), { rankKey: [TIERS.MAINTENANCE, 0.5] });
+    const maintenanceInA = candidate(place(1, { region: 'Zone A' }), { rankKey: [TIERS.FILL, -20, -21, -2] });
     assert.deepEqual(outOfZoneCommitments([maintenanceInA], 'Zone B'), []);
   });
 });
@@ -487,19 +515,16 @@ describe('generateDraft', () => {
   });
 
   test("default zone shifts to the next-highest remaining candidate's region after dedupe", async () => {
-    // East's best candidate (high capacity) outranks Southwest's (also high,
-    // but East is listed first and capacityRank ties keep insertion order via
-    // a stable sort) only for day 1; a tight budget fits exactly one stop, so
-    // after day 1 dedupes East's top pick, day 2 should reconsider and pick
-    // whichever region now has the top remaining candidate. capacity_status
-    // is left at place()'s default ('estimated', i.e. not yet pre-qualified)
-    // so all three stay in the EXPLORATION tier and rank purely by
-    // capacity_level (this test's whole point) rather than jumping to a
-    // different tier - every candidate resolves to the SAME pre_qualification
-    // duration as a result, and real haversine drive time from DOWNTOWN alone
-    // (14min to East, 16min to Southwest) already makes the 1-hour budget too
-    // tight for a second stop chained behind the first (drive+15+3+5 >= 23min
-    // remaining either way).
+    // Nothing here is due (no created_at, so every candidate is FILL with
+    // dueIn = its cadence), which makes the zone pick "the top-ranked
+    // candidate's region" - East's high-capacity place (Weekly, due in 7)
+    // ties Southwest's, and East is listed first. A tight budget fits
+    // exactly one stop, so after day 1 dedupes East's top pick, day 2 should
+    // reconsider: East's remaining candidate is Quarterly (due in 90),
+    // Southwest's is Weekly (due in 7). Every candidate resolves to the SAME
+    // pre_qualification duration, and real haversine drive time from
+    // DOWNTOWN alone (14min to East, 16min to Southwest) already makes the
+    // 1-hour budget too tight for a second stop chained behind the first.
     const eastTop = candidate(place(1, { region: 'East Lincoln', capacity_level: 'high' }));
     const eastSecond = candidate(place(2, { region: 'East Lincoln', capacity_level: 'low' }));
     const southwestTop = candidate(place(3, { region: 'Southwest Lincoln', capacity_level: 'high', lat: SOUTHWEST_LINCOLN.lat, lng: SOUTHWEST_LINCOLN.lng }));
@@ -654,27 +679,27 @@ describe('generateDraft', () => {
 
   test('config.scheduling override changes rank order', async () => {
     // capacity high + relationship strong -> cadence 14. lastVisitDate is 21
-    // days before day 1 (2026-07-14) -> urgency 21/14 = 1.5x cadence. Under
-    // the default NEGLECT_MULTIPLIER (2), 1.5 < 2 so the verified place stays
-    // in maintenance and an estimated (exploration) competitor outranks it.
-    // Lowering NEGLECT_MULTIPLIER to 1.01 pushes 1.5x into the endangered
-    // tier, which outranks exploration.
-    const verified = candidate(
+    // days before day 1 (2026-07-14) -> 1.5x, DUE. The competitor entered
+    // the book 3 days before day 1 and is Weekly, so it is FILL (due in 4).
+    // DUE beats FILL by default. Stretching the high/strong cell to 30 days
+    // makes the visited place 0.7x - FILL, due in 9 - and now the competitor,
+    // due sooner, comes first.
+    const visited = candidate(
       place(1, { capacity_status: 'verified', capacity_level: 'high', relationship_level: 'strong', region: 'East Lincoln' }),
       { lastVisitDate: '2026-06-23' }
     );
-    const estimated = candidate(place(2, { capacity_status: 'estimated', capacity_level: 'high', region: 'East Lincoln' }));
+    const newcomer = candidate(place(2, { capacity_status: 'estimated', capacity_level: 'high', region: 'East Lincoln', created_at: '2026-07-11' }));
 
     const withDefault = await generateDraft({
-      candidates: [verified, estimated], days: mkDays(1, 1), homeBase: DOWNTOWN,
+      candidates: [visited, newcomer], days: mkDays(1, 1), homeBase: DOWNTOWN,
     });
     const withOverride = await generateDraft({
-      candidates: [verified, estimated], days: mkDays(1, 1), homeBase: DOWNTOWN,
-      config: { scheduling: { NEGLECT_MULTIPLIER: 1.01 } },
+      candidates: [visited, newcomer], days: mkDays(1, 1), homeBase: DOWNTOWN,
+      config: { scheduling: { CADENCE_DAYS: { ...defaultSchedulingConfig.CADENCE_DAYS, high: { ...defaultSchedulingConfig.CADENCE_DAYS.high, strong: 30 } } } },
     });
 
-    assert.equal(withDefault.days[0].stops[0].place_id, 2, 'default: exploration wins while merely due');
-    assert.equal(withOverride.days[0].stops[0].place_id, 1, 'override: lower NEGLECT_MULTIPLIER rescues the verified place first');
+    assert.equal(withDefault.days[0].stops[0].place_id, 1, 'default: the due place wins over one not yet due');
+    assert.equal(withOverride.days[0].stops[0].place_id, 2, 'override: a longer cadence makes the visited place not-yet-due, and the sooner-due newcomer leads');
   });
 
   test('config.drive override changes driveMinutes', async () => {

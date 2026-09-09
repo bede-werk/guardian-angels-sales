@@ -9,6 +9,7 @@
 // the chip shows the level it resolves to. See server services/priority.js.
 import React from 'react';
 import { outcomeLabel, RELATIONSHIP_LABELS, CAPACITY_LABELS, CAPACITY_RATING_LABELS, VISIT_STATUS_LABELS } from '../../api';
+import { BAND_LABELS } from '../../rotation';
 
 // A visit's outcome (substantive / introduced_new / brief / materials_only /
 // unavailable / declined). Renders nothing if no outcome has been logged yet.
@@ -57,14 +58,15 @@ export function CapacityChip({ level, overridden, notQualified }) {
   );
 }
 
-// A place named as one of the ~25 that matter more than their referral volume
-// says (places.is_all_star). Deliberately a star: it's the same judgment the
-// retired ⭐ Priority flag was reaching for, now with a defined meaning, a real
-// effect on cadence, and a visible count protecting its scarcity - see
-// server migration 20260824000000 for why rebuilding it was intentional.
-export function AllStarChip({ isAllStar }) {
-  if (!isAllStar) return null;
-  return <span className="badge all-star" title="All-star: one of the handful of places that matter most. Lifts its visit cadence unless it is already at the top.">★ All-star</span>;
+// One of the handful of places (KEY_ACCOUNT_TARGET, ~6) we have decided to
+// invest in regardless of what the numbers say yet - places.is_key_account.
+// Deliberately a star: it's the same judgment the retired ⭐ Priority flag
+// was reaching for, now with a defined meaning, a real effect on cadence
+// (one capacity row up, so a shorter gap between visits), and a visible
+// count protecting its scarcity. Called all-star until 2026-09-04.
+export function KeyAccountChip({ isKeyAccount }) {
+  if (!isKeyAccount) return null;
+  return <span className="badge key-account" title="Key account: one of the few places we have decided to invest in regardless of what the numbers say yet. Lifts its visit cadence unless it is already at the top.">★ Key account</span>;
 }
 
 // The rep's OWN capacity rating, as opposed to CapacityChip's computed level
@@ -92,6 +94,17 @@ export function CapacityRatingChip({ ratingKey }) {
 export function StatusChip({ status }) {
   if (!status) return null;
   return <span className={`badge st-${status}`}>{VISIT_STATUS_LABELS[status] || status}</span>;
+}
+
+// Which band of the rotation put a stop where it is (rotation-spec.md §3.3):
+// a promise that has come due, a place that is due on its cadence, or a
+// nearby fill that is not due yet. Its own .due-* family per UI_SPEC's rule
+// - a new value set, not a reuse of rel-/cap-'s three tints - with promise
+// on the commitment blue every promise badge already wears, due on teal,
+// and nearby on the neutral grey.
+export function DueChip({ band }) {
+  if (!band || !BAND_LABELS[band]) return null;
+  return <span className={`badge due-${band}`}>{BAND_LABELS[band]}</span>;
 }
 
 // A place's Source Category (Hospitals, Hospice, Physicians, etc.) as a

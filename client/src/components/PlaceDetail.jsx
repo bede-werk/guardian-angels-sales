@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react';
+import PayerMix from './ui/PayerMix';
 import { api, navigateUrl, formatDate, crossRepFloorWarningText, VISIT_TYPE_LABELS, isSnoozeActive, isDoNotVisitActive, suppressionNote } from '../api';
 import Button from './ui/Button';
 import EmptyState from './ui/EmptyState';
@@ -694,6 +695,10 @@ export default function PlaceDetail({ placeId, userId, onClose, onChanged, onDel
                 <div className="tiny muted">
                   Last referral: {data.referral_metrics.last_referral_date ? formatDate(data.referral_metrics.last_referral_date) : 'none yet'} · {data.referral_metrics.referrals_last_90_days} in the last 90 days
                 </div>
+                {/* Payer mix over the trailing year - the same window and the
+                    same attribution the cadence bump reads, so what is shown
+                    here is what the planner acted on. */}
+                <PayerMix mix={data.payer_mix} />
                 {data.people.length === 0 ? (
                   <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                     <EmptyState message="No one on file here yet." compact />

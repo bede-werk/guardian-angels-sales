@@ -1,5 +1,5 @@
 import React from 'react';
-import { formatDate } from '../api';
+import { formatDate, REFERRAL_CLASS_LABELS } from '../api';
 import Button from './ui/Button';
 import useClosingTransition from '../hooks/useClosingTransition';
 
@@ -26,7 +26,7 @@ export default function ReferralDetailModal({ referral, person, onClose, onEdit,
             <strong>Came from:</strong> {referral.place_name || 'No place on file at the time'}
           </div>
           <div className="tiny">
-            <strong>Class:</strong> {referral.class || <span className="muted">Not recorded</span>}
+            <strong>Payer source:</strong> {referral.class ? (REFERRAL_CLASS_LABELS[referral.class] || referral.class) : <span className="muted">Not recorded</span>}
           </div>
           <div className="tiny"><strong>Notes:</strong> {referral.notes || '-'}</div>
         </div>

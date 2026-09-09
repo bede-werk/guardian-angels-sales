@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import PayerMix from './ui/PayerMix';
 import { api, formatDate, MONTH_NAMES, daysInMonth, suppressionNote } from '../api';
 import Button from './ui/Button';
 import EmptyState from './ui/EmptyState';
@@ -575,6 +576,7 @@ export default function PersonDetail({ personId, userId, onClose, onChanged, onD
                 <div className="tiny muted">
                   Last referral: {metrics.last_referral_date ? formatDate(metrics.last_referral_date) : 'none yet'} · {metrics.referrals_last_90_days} in the last 90 days
                 </div>
+                <PayerMix mix={data.payer_mix} />
                 {data.referrals.length === 0 ? (
                   <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                     <EmptyState message="No referrals logged for this person yet." compact />

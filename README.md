@@ -5,7 +5,7 @@ A full-stack app for planning and logging referral-place sales visits around Lin
 - **Backend:** Node.js + Express + Knex, SQLite locally (swap to PostgreSQL for the cloud with no query changes)
 - **Frontend:** React + Vite
 - **Data:** imported from `Guardian Angels Sales List.xlsx` (sheet `📋 Visit Tracker`, ~263 places)
-- **Tests:** 561 unit tests (`cd server && npm test`)
+- **Tests:** 749 unit tests (`cd server && npm test`)
 
 ---
 
@@ -13,11 +13,11 @@ A full-stack app for planning and logging referral-place sales visits around Lin
 
 Six tabs, plus a Settings page behind the ⚙ in the header.
 
-- **Dashboard** - five live cards: today's route (count, first/next stop, drive-time estimate, a Navigate button that hands the day to Google Maps), the ISO week day-by-day, outstanding commitments (overdue + the next N days), recent referrals, and top referral partners. Cards 1-2 are scoped to the logged-in rep; commitments and referrals are org-wide facts and deliberately are not. The dashboard is a full editing surface, not a read-only summary - rows open the real detail modals.
-- **Route Planner** - generates a multi-day draft of proposed visits from a four-tier priority model (commitment > endangered > exploration > maintenance), sequenced by real driving routes (OSRM) within a daily time budget. Live-editable (reorder, add, remove, change visit type, re-optimize, pick a different zone for a day) with in-place time/budget recalculation, plus a "suggest a stop" prompt on under-budget days. Commit a day (or everything remaining) to turn proposed stops into real visits; committed days can be reopened or undone. Multi-user collision protection stops two reps being double-booked into the same place on the same day.
+- **Dashboard** - six live cards: today's route (count, first/next stop, drive-time estimate, a Navigate button that hands the day to Google Maps), **Due Now** (what the rotation says is due, org-wide, with the why/what lines), the ISO week day-by-day, outstanding commitments (overdue + the next N days), recent referrals (split into partner referrals and call-ins), and top referral partners (ranked by payer value, not count). When nothing is planned for today it offers **Plan Today from Here** - your location, today's date, one click to a proposal. Cards 1-2 are scoped to the logged-in rep; commitments and referrals are org-wide facts and deliberately are not. The dashboard is a full editing surface, not a read-only summary - rows open the real detail modals.
+- **Route Planner** - generates a multi-day draft of proposed visits from the rotation (promise > due > nearby, see below), sequenced by real driving routes within a daily time budget. Every stop says why it is there and what to do when you arrive. Live-editable (reorder, add, remove, change visit type, re-optimize, pick a different zone for a day) with in-place time/budget recalculation, plus a "suggest a stop" prompt on under-budget days. Commit a day (or everything remaining) to turn proposed stops into real visits; committed days can be reopened or undone. Multi-user collision protection stops two reps being double-booked into the same place on the same day.
 - **Calendar** - a month grid of every visit, toggleable between "mine" and "all reps", with 🎂 birthday badges on the days contacts have one.
 - **Visits** - search, filter and paginate over every visit ever recorded, across every status. This is the only screen that surfaces snoozed and skipped visits.
-- **Places** - the place directory. Search and filter by category, computed capacity level, all-star, unrated, and region; sort by name, last visit, my last visit, referral count, or last referral. Full CRUD, inline place creation from other forms, and each row shows its last completed visit, a preview contact, and the place's live referral tally.
+- **Places** - the place directory. Search and filter by category, computed capacity level, key account, unrated, and region; sort by name, last visit, my last visit, referral count, or last referral. Full CRUD, inline place creation from other forms, and each row shows its last completed visit, a preview contact, and the place's live referral tally.
 - **People** - a cross-place directory of every individual contact, independent of place assignment (a person doesn't need a place, and a place doesn't need a person). Search, filter by place and category, and the same sort options as Places.
 - **Settings (⚙)** - every tunable constant in the scheduling model, editable and explained, in eight sections: Visit Cadence, Capacity, Relationship Strength, Visit Types and Time, Drive Time Estimates, Route Planner, Referrals, Dashboard. Three layers: `config/*.js` ships the defaults, the `settings` table stores only what's been changed, and `config/tunables.js` says what each one means and what values are legal. See `SETTINGS_PAGE.md`.
 
@@ -25,24 +25,38 @@ Six tabs, plus a Settings page behind the ⚙ in the header.
 
 ## How the app decides where to go
 
-Nothing about a place's importance is a manual field you have to remember to update. Two computed axes drive the schedule, and each has a clearly-flagged manual override.
+**Every place has a cadence and a next-due date. A day is built from what is due, most important first, and topped up with what is nearby.** That is the whole model. Nothing about a place's importance is a manual field you have to remember to update.
 
-**Capacity** (`server/src/services/capacity.js`) - how many homecare referrals a place sends per month, *to anyone*, excluding whatever their own in-house service absorbs. Potential, not realized: "how much they could send," not "how much they send us." Resolved from a ladder of a rep's capacity rating, their own pre-qualification answer, our measured referral throughput, and a category-based guess, then bucketed **low / medium / high** (medium starts at 4/mo, high at 11/mo - both editable in Settings). The core invariant: measurement may only ever *raise* the number, never lower it - our own volume proves a floor, but zero volume from us proves nothing about what they send elsewhere. See `capacity-computation-spec.md`.
+Two computed axes set the cadence, and each has a clearly-flagged manual override.
+
+**Capacity** (`server/src/services/capacity.js`) - how many homecare referrals a place sends per month, *to anyone*, excluding whatever their own in-house service absorbs. Potential, not realized: "how much they could send," not "how much they send us." Resolved from a ladder of a rep's capacity rating, their own pre-qualification answer, our measured referral throughput, and a category-based guess, then bucketed **low / medium / high** (medium starts at 1/mo, high at 4/mo - both editable in Settings). The core invariant: measurement may only ever *raise* the number, never lower it. See `capacity-computation-spec.md`.
 
 **Relationship strength** (`server/src/services/relationship.js`) - measured at the *person* level and rolled up to the place, from what actually happened on visits (who was met, what the outcome was), decaying over time. Bucketed **weak / medium / strong**. Deliberately not driven by referral *volume* - that's capacity's job, and if both axes read the same signal they collapse into one and the most valuable cell of the cadence table (high capacity + weak relationship) empties out by construction.
 
-The two axes index a 3×3 **cadence table** - how many days should pass between visits - guarded by a hard floor between visits, a fatigue stretch for places visited too often lately, and an overdue rescue multiplier. On top of that, the ranker sorts candidates into four tiers:
+The two axes index a 3x3 **cadence table** - days between visits - guarded by a hard floor and a fatigue stretch for places visited too often lately. The number that comes out is also the place's **name** in the app: Weekly, Every 3 weeks, Monthly, Quarterly. Retune the table and the labels follow, so a label can never describe a schedule the planner does not keep.
 
-| Tier | What it means |
-| --- | --- |
-| **Commitment** | You promised to come back on a date. Ranked by how overdue that promise is. |
-| **Endangered** | Past its cadence and getting worse. |
-| **Exploration** | Never pre-qualified - we don't know what this place is worth yet. Ages upward so a place can't starve in this tier forever. |
-| **Maintenance** | Everything else, by urgency. |
+A place is **due** once more days have passed than its cadence allows. A place nobody has ever visited counts from the day it entered the book, so it comes due on its own cadence like everything else rather than being permanently urgent.
 
-**All-star** (`places.is_all_star`) is a third input, not a third dimension: a scarce flag for the ~25 places that matter most, with the live count shown wherever it's set so it can't quietly drift into meaninglessness the way the old ⭐ Priority flag did.
+The ranker then sorts eligible places into three bands:
 
-> Retired: `tier`, `is_priority`, `priority_score`, `capacity_level`, `capacity_status`, `capacity_monthly_referrals` and `relationship_level` were all dropped from `places` on 2026-08-25 (migration `20260825000000`). Every one was a manual field replaced by a computed one. Don't reintroduce them.
+| Band | What it means | Ordered by |
+| --- | --- | --- |
+| **Promise** | You promised to come back on a date, and it has come. | Most overdue promise first |
+| **Due** | More days have passed than its cadence allows. | **Shortest cadence first**, then most overdue |
+| **Nearby** | Not due yet, but the day has room. | Soonest-due first |
+
+Cadence is the unit of importance: a Weekly place slightly overdue goes before a Quarterly place three times overdue. The overdue ratio only orders places that share a cadence. There is deliberately **no rescue** for long-cadence places - a place that rarely refers is visited when a day has slack and it is nearby, and never otherwise.
+
+Two flags lift a place one capacity row, which is to say onto a shorter cadence. They stack, and neither changes the capacity number itself:
+
+- **Key account** (`places.is_key_account`) - one of the handful of places (target: 6) you have decided to invest in regardless of what the numbers say yet. The live count shows against the target so the flag can't quietly drift into meaninglessness.
+- **Private-pay producer** - a place whose referrals over the trailing year are mostly private pay. Quality changes how often you go; it never changes what the place is said to send.
+
+Every proposed stop says **why it is there** and **what to do**: `Due · Weekly · never visited` over `Pre-qualify: do they refer to homecare, and about how often?`. See `rotation-spec.md` for the full design, and `server/src/scripts/rotation-compare.js` to see what any ranking change would actually do to the real book.
+
+> Retired 2026-09-04: the four-tier ranker (commitment / endangered / exploration / maintenance), the `Infinity` urgency for never-visited places, the exploration aging guard, and `places.exploration_eligible_since`. All of it made places nobody had pre-qualified outrank places we know are valuable, which on the real book meant 265 of 268 places were tied for first. Don't reintroduce them - see `HANDOFF.md` §27.
+
+> Retired 2026-08-25: `tier`, `is_priority`, `priority_score`, `capacity_level`, `capacity_status`, `capacity_monthly_referrals` and `relationship_level` were all dropped from `places`. Every one was a manual field replaced by a computed one.
 
 ---
 
@@ -123,7 +137,7 @@ port 4000, so you only ever open the one URL in your browser.
 | `npm run geocode` | Backfill lat/lng for every place without a `geocoded_at` yet (idempotent) |
 | `npm run seed` | `migrate` + `import` |
 | `npm run reset` | Drop everything and re-seed from Excel |
-| `npm test` | Run the unit test suite (561 tests) |
+| `npm test` | Run the unit test suite (749 tests) |
 | `npm run relationship:distribution` | Print how the computed relationship levels spread across the real book |
 | `npm run capacity:distribution` | Same, for computed capacity levels |
 | `npm run dev` | Start API with `--watch` auto-reload |
@@ -153,9 +167,9 @@ All routes require an `Authorization: Bearer <token>` header (obtained via
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/places` | List/search/filter (`search, category, capacity, allStar, unrated, region, sort`) - includes each place's `referral_metrics`, computed capacity and relationship, last-visit dates and a preview contact |
+| GET | `/api/places` | List/search/filter (`search, category, capacity, keyAccount, unrated, region, sort`) - includes each place's `referral_metrics`, computed capacity and relationship, last-visit dates and a preview contact |
 | GET | `/api/places/:id` | Place + visit history + upcoming visits + roster (each with their own `referral_metrics`) + rolled-up `referral_metrics` + computed `relationship` + computed `capacity` + capacity observations + commitments (outstanding/discharged) |
-| GET | `/api/places/meta/filters` | Categories in use, all categories, regions, capacity levels, rating choices and thresholds, all-star count vs target |
+| GET | `/api/places/meta/filters` | Categories in use, all categories, regions, capacity levels, rating choices and thresholds, key-account count vs target |
 | GET | `/api/places/check-address` · `/api/places/check-duplicate` | Pre-save checks for the create/edit form |
 | POST | `/api/places` | Create a place (geocoded on the way in; unrecognized addresses return `422 ADDRESS_UNRECOGNIZED` unless `confirm_address`) |
 | PATCH | `/api/places/:id` | Update a place. `relationship_level_override` and `capacity_override_level` are handled separately from the plain fields, because setting one also stamps who did it and when |
@@ -219,7 +233,7 @@ All routes require an `Authorization: Bearer <token>` header (obtained via
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/dashboard?userId=&date=` | All five dashboard cards in one response |
+| GET | `/api/dashboard?userId=&date=` | All six dashboard cards in one response, including `due_now` (the rotation's due list, org-wide) |
 | GET · POST · PATCH · DELETE | `/api/categories[/:id]` | Manage the category list |
 | GET | `/api/settings` | Every tunable: its meaning, bounds, shipped default, value in effect, and who last changed it |
 | GET | `/api/settings/values` | Just the current values (what the client reads) |
@@ -269,13 +283,13 @@ git push heroku main         # runs heroku-postbuild, then the Procfile release 
 ## Data model
 
 - **users** - team members (`id, name, email, password_hash, auth_token`).
-- **places** - referral places (`name, category, address, city, state, zip, region, phone, notes, lat, lng, geocoded_at`), plus the judgment fields: `capacity_seed`/`capacity_seeded_at` (a rep's rating), `capacity_override_level`/`_reason`/`_at`, `relationship_level_override`/`_at`/`_by`, `is_all_star`, `exploration_eligible_since`, `snooze_until`, and `do_not_visit`/`do_not_visit_until`. `lat`/`lng` are resolved automatically from the address. Deleting a place only deletes the place row.
+- **places** - referral places (`name, category, address, city, state, zip, region, phone, notes, lat, lng, geocoded_at`), plus the judgment fields: `capacity_seed`/`capacity_seeded_at` (a rep's rating), `capacity_override_level`/`_reason`/`_at`, `relationship_level_override`/`_at`/`_by`, `is_key_account`, `is_internal`, `snooze_until`, and `do_not_visit`/`do_not_visit_until`. `lat`/`lng` are resolved automatically from the address. Deleting a place only deletes the place row.
 - **people** - individual contacts (`place_id` nullable, `name, title, email, phone, preferences, notes, birthday_month, birthday_day, relationship_seed, relationship_seeded_at`). `place_id` is `ON DELETE SET NULL` - a person survives their place being deleted, and can be detached or reassigned freely.
 - **visits** - one planned/completed/skipped TRIP by a user to a place on a date, with `sort_order` (route order), `notes`, `visit_type`, `actual_duration_minutes`, `status`, `snoozed_until`, `resolved_at`, `source`, `planned_manually`, `planner_committed`, `created_by_user_id`, and a `place_name` snapshot so history stays readable even after the live place record is gone. `place_id` is `ON DELETE SET NULL`. Two partial unique indexes stop the same place being double-booked on the same date.
 - **visit_encounters** - one row per person/category met on a trip (`visit_id` `ON DELETE CASCADE`, `person_id` `ON DELETE SET NULL`, `person_name/title/email/phone` snapshot, `met_with_type, outcome, they_requested`). A partial unique index stops the same person being recorded twice on one trip.
 - **place_commitments** - a dated promise to return (`place_id, promised_date, person_id, note, source_visit_id, created_by_user_id`), discharged via `discharged_at` + `discharge_reason` (`fulfilled` / `superseded` / `waived`), with `superseded_by_id` chaining reschedules. Outstanding = `discharged_at IS NULL`.
 - **capacity_observations** - the append-only history behind a computed capacity number (`place_id, monthly_referrals, source, observed_at, person_id, visit_id, note`). `person_id` is nullable so a place can still say "verified by Sharon" after Sharon's own record is gone.
-- **referrals** - one referral, attributed to a `person_id` and a `place_id` snapshot (both `ON DELETE SET NULL`), with `referral_date` and `notes`. Nothing about relationship strength is stored here.
+- **referrals** - one referral, attributed to a `person_id` and a `place_id` snapshot (both `ON DELETE SET NULL`), with `referral_date`, `notes`, and a `class` naming the payer source (`private_pay` / `va` / `medicaid_waiver`). Nothing about relationship strength is stored here.
 - **categories** - the canonical category list (`name`, unique).
 - **settings** - only the tunables that have been changed from their shipped default (`key, value, updated_by, updated_at`).
 - **schedule_drafts** / **schedule_draft_stops** - a rep's in-progress route plan before it's committed into real visits.
@@ -286,9 +300,10 @@ git push heroku main         # runs heroku-postbuild, then the Procfile release 
 
 | File | What's in it |
 | --- | --- |
-| `HANDOFF.md` | The main project narrative - data model, decisions, conventions, and a dated section per major feature (§16 relationship, §17 encounters, §18 capacity, §19 terminal states, §20 manual planning, §21 settings, §22 Visits tab, §23-25 the capacity rating and column drops) |
+| `HANDOFF.md` | The main project narrative - data model, decisions, conventions, and a dated section per major feature (§16 relationship, §17 encounters, §18 capacity, §19 terminal states, §20 manual planning, §21 settings, §22 Visits tab, §23-25 the capacity rating and column drops, §27 the rotation) |
 | `NOTES.md` | Running log of audits, bug hunts and fixes |
 | `UI_SPEC.md` | The living pattern catalog - buttons, chips, dismiss affordances, and the title rules. Check it before inventing a new one |
 | `SETTINGS_PAGE.md` | The Settings page's three-layer architecture and its one rule: read tunables at call time, never at require time |
+| `rotation-spec.md` | **How the app decides where to go**: the three bands, the cadence labels, the payer bump, the internal flag. Read this before touching the ranker |
 | `capacity-computation-spec.md` | The full capacity model, including the self-confirming-guess failure mode it exists to prevent |
 | `ROUTEPLANNER_PROGRESS.md` | The route planner's design and build history |

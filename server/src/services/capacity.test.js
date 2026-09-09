@@ -9,7 +9,6 @@ const {
   measuredFloorByPlace,
   computeCapacityForPlaces,
   computeCapacityForPlace,
-  nextExplorationEligibleSince,
   toDateOnly,
 } = require('./capacity');
 const config = require('../config/scheduling');
@@ -262,18 +261,6 @@ describe('computeCapacityPure - qualification', () => {
   });
 });
 
-// Step 7 (capacity-computation-spec.md §8.2's own migration): the value
-// stamped onto places.exploration_eligible_since at observation-insert time
-// - the date THIS observation goes stale, not derived later at read time.
-// See the migration's own header for why a live `?? created_at` fallback
-// was rejected.
-describe('nextExplorationEligibleSince - step 7 dual-write stamp', () => {
-  test('is exactly observedAt + CAPACITY_STALE_DAYS, independent of asOf', () => {
-    const observedAt = '2026-01-01';
-    assert.equal(nextExplorationEligibleSince(observedAt, config), daysBefore(observedAt, -config.CAPACITY_STALE_DAYS));
-  });
-});
-
 describe('computeCapacityPure - staleness', () => {
   test('observed exactly CAPACITY_STALE_DAYS ago is fresh; one day older is stale', () => {
     const fresh = computeCapacityPure({
@@ -370,8 +357,16 @@ describe('measuredFloorByPlace - exposure gate', () => {
     await db('users').insert({ id: 1, name: 'Bede', email: 'bede@test.local' });
     await db('places').insert([
       { id: 1, name: 'Two Referrals, 200 Days', category: 'Hospice', created_at: daysBefore(ASOF, 400) },
-      { id: 2, name: 'Three Referrals, 170 Days', category: 'Hospice', created_at: daysBefore(ASOF, 400) },
+      // Created the same day as its first referral, so exposure is exactly
+      // 170d under the earlier-of anchor rule (spec §6.2, corrected
+      // 2026-09-03) - a created_at further back would count as observation
+      // time and clear the gate.
+      { id: 2, name: 'Three Referrals, 170 Days', category: 'Hospice', created_at: daysBefore(ASOF, 170) },
       { id: 3, name: 'Three Referrals, 200 Days', category: 'Hospice', created_at: daysBefore(ASOF, 400) },
+      // Imported history: the place row is 60 days old but its referrals go
+      // back 500 days. Under the old later-of anchor this read as 60d of
+      // exposure and was gated out; under earlier-of it is 365d (capped).
+      { id: 4, name: 'Imported History', category: 'Hospice', created_at: daysBefore(ASOF, 60) },
     ]);
     await db('referrals').insert([
       // Place 1: fails the COUNT gate (2 < MEASURED_MIN_REFERRAL_COUNT) even
@@ -387,6 +382,12 @@ describe('measuredFloorByPlace - exposure gate', () => {
       { place_id: 3, referral_date: daysBefore(ASOF, 200) },
       { place_id: 3, referral_date: daysBefore(ASOF, 100) },
       { place_id: 3, referral_date: daysBefore(ASOF, 50) },
+      // Place 4: first referral long before the row existed (outside the
+      // window, so it anchors exposure but is not counted), then three inside.
+      { place_id: 4, referral_date: daysBefore(ASOF, 500) },
+      { place_id: 4, referral_date: daysBefore(ASOF, 300) },
+      { place_id: 4, referral_date: daysBefore(ASOF, 150) },
+      { place_id: 4, referral_date: daysBefore(ASOF, 30) },
     ]);
   });
 
@@ -404,10 +405,20 @@ describe('measuredFloorByPlace - exposure gate', () => {
     assert.equal(byPlace.has(2), false);
   });
 
-  test('3 referrals over 200 days of exposure -> non-null', async () => {
+  test('3 referrals, row created 400d ago -> non-null, exposure capped at 365', async () => {
+    // The row predates the first referral by 200 days, and that quiet stretch
+    // is observation time too - exposure runs from created_at, capped at 365.
     const byPlace = await measuredFloorByPlace(db, [3], ASOF, config);
     assert.equal(byPlace.has(3), true);
-    assert.equal(byPlace.get(3), Math.round(3 / (200 / 30.44)));
+    assert.equal(byPlace.get(3), Math.round(3 / (365 / 30.44)));
+  });
+
+  test('referral history predating the place row anchors exposure at the first referral', async () => {
+    // 60-day-old row, 500-day-old first referral: exposure is 365 (capped),
+    // not 60, so the gate no longer hides the three in-window referrals.
+    const byPlace = await measuredFloorByPlace(db, [4], ASOF, config);
+    assert.equal(byPlace.has(4), true);
+    assert.equal(byPlace.get(4), Math.round(3 / (365 / 30.44)));
   });
 });
 

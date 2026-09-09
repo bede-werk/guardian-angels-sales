@@ -189,7 +189,7 @@ Our own referral throughput, converted to a monthly rate:
 
 ```
 window        = referrals attributed to this place, observed_at in (asOf - 365d, asOf]
-exposureDays  = min(365, asOf - max(place.created_at, firstReferralDate))
+exposureDays  = min(365, asOf - min(place.created_at, firstReferralDate))
 monthlyRate   = round( count(window) / (exposureDays / 30.44) )
 ```
 
@@ -199,6 +199,8 @@ Exposure gate. Return null unless both:
 MEASURED_MIN_EXPOSURE_DAYS: 180,
 MEASURED_MIN_REFERRAL_COUNT: 3,
 ```
+
+> **2026-09-03 correction - the exposure anchor is the EARLIER of `created_at` and the first referral, not the later.** The original formula used `max(...)`. Exposure means "how long have we been observing this place," and a referral logged before the place row existed is evidence of observation, not noise. This mattered the day the eRSP backlog landed (2026-08-28): every place row dates from the 2026-07-06 import while referral history runs back to 2019, so under `max` the whole book read as ~60 days of exposure and the 180-day gate hid every place's real throughput until January 2027. With `min`, the trailing-365-day window count and the 365-day exposure cap still bound the rate, so an old first referral cannot inflate it - it only stops the gate from hiding what a place has actually sent.
 
 Small counts are noisy. Because the floor only ratchets upward, the failure mode of a loose gate is over-stating capacity and over-visiting - less costly than the reverse, but still real.
 

@@ -86,7 +86,7 @@ export const api = {
     return request(`/places/check-duplicate${q ? `?${q}` : ''}`);
   },
   // Bulk capacity rating (the "Rate capacity" screen). entries:
-  // [{ place_id, seed?, is_all_star? }] - a null seed clears that place's
+  // [{ place_id, seed?, is_key_account? }] - a null seed clears that place's
   // rating; an omitted key leaves that field alone, so a place can be starred
   // without re-stamping its rating date.
   rateCapacity: (entries) => request('/places/rate-capacity', { method: 'POST', body: entries }),
@@ -377,6 +377,15 @@ export const RELATIONSHIP_LABELS = {
 };
 
 // Display labels for a computed capacity level (services/capacity.js).
+// Referral payer sources, in value order (rotation-spec.md §3.7). The keys
+// are what the server stores and validates; server/src/config/referrals.js
+// is the source of truth and GET /api/referrals/classes serves the same list.
+export const REFERRAL_CLASS_LABELS = {
+  private_pay: 'Private pay',
+  va: 'VA',
+  medicaid_waiver: 'Medicaid waiver',
+};
+
 export const CAPACITY_LABELS = {
   high: 'High',
   medium: 'Medium',

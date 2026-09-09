@@ -209,9 +209,10 @@ function levelForScore(score) {
 // Cooling down (PLACE): flagged once a place is this many times past its own
 // target cadence (see schedulingEngine.js's targetCadenceDays/urgency - the
 // exact function the route planner itself uses to decide when a place is
-// overdue for a rescue visit). Deliberately EARLIER than NEGLECT_MULTIPLIER
-// (2.0, config/scheduling.js) - an early warning that shows before the
-// scheduler's own "endangered" tier kicks in, not a duplicate of it.
+// overdue). Deliberately EARLIER than "due" alone would suggest - at 1.25x
+// the place has been due for a quarter of a cadence - so this reads as an
+// early warning on the place, not a duplicate of the planner's own DUE band
+// (rotation-spec.md §3.3; the ENDANGERED tier this used to sit under is gone).
 // COOLING_THRESHOLD lives in config/relationship.js (1.25 by default).
 
 // Cooling down (PERSON): flagged once it's been this fraction of the

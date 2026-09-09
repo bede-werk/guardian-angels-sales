@@ -25,4 +25,9 @@ module.exports = {
 
   // How many people the "Top referral partners" leaderboard shows.
   TOP_PARTNERS_LIMIT: 10,
+
+  // Due Now card (rotation-spec.md §8): how many of the org-wide due places
+  // the card lists, in rank order. The counts above the list are never
+  // capped.
+  DUE_NOW_LIMIT: 8,
 };

@@ -1,5 +1,5 @@
-import React, { useEffect, useId, useState } from 'react';
-import { api, today } from '../api';
+import React, { useId, useState } from 'react';
+import { api, today, REFERRAL_CLASS_LABELS } from '../api';
 import Button from './ui/Button';
 import useClosingTransition from '../hooks/useClosingTransition';
 
@@ -35,21 +35,13 @@ export default function ReferralModal({ people = [], person, placeName, referral
   });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
-  // Payer sources already on file, offered as autocomplete. Free text is
-  // still allowed - this only exists so the same payer gets spelled the same
-  // way twice. A failure here costs nothing but the suggestions.
-  const [classes, setClasses] = useState([]);
-
-  useEffect(() => {
-    let cancelled = false;
-    api.referrals.classes()
-      .then((rows) => { if (!cancelled) setClasses(rows); })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, []);
 
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
-  const canSave = form.person_id && form.notes.trim();
+  // The payer source is required on a NEW referral (rotation-spec.md §3.7)
+  // - the value is the point - but optional when editing a legacy row that
+  // never had one, so old history can be corrected without being blocked.
+  const classRequired = !referral;
+  const canSave = form.person_id && form.notes.trim() && (!classRequired || form.class);
 
   // Where the referral came from - the frozen snapshot on an existing one,
   // otherwise the place this new referral will be stamped with (see header).
@@ -62,7 +54,7 @@ export default function ReferralModal({ people = [], person, placeName, referral
       const payload = {
         referral_date: form.referral_date || null,
         notes: form.notes || null,
-        class: form.class.trim() || null,
+        class: form.class || null,
       };
       const saved = referral
         ? await api.referrals.update(referral.id, payload)
@@ -110,19 +102,20 @@ export default function ReferralModal({ people = [], person, placeName, referral
             <input id={`${uid}-date`} type="date" value={form.referral_date} onChange={set('referral_date')} />
           </div>
 
-          <div style={{ maxWidth: 260 }}>
-            <label className="field" htmlFor={`${uid}-class`}>Class</label>
-            <input
-              id={`${uid}-class`}
-              type="text"
-              list={`${uid}-class-options`}
-              placeholder="Payer source, e.g. Private Pay"
-              value={form.class}
-              onChange={set('class')}
-            />
-            <datalist id={`${uid}-class-options`}>
-              {classes.map((c) => <option key={c} value={c} />)}
-            </datalist>
+          <div>
+            <label className="field">Payer source{classRequired ? '' : ' (optional)'}</label>
+            <div className="tag-list">
+              {Object.entries(REFERRAL_CLASS_LABELS).map(([key, label]) => (
+                <Button
+                  key={key}
+                  size="small"
+                  variant={form.class === key ? 'primary' : 'secondary'}
+                  onClick={() => setForm((f) => ({ ...f, class: f.class === key ? '' : key }))}
+                >
+                  {label}
+                </Button>
+              ))}
+            </div>
           </div>
 
           <div>

@@ -174,10 +174,25 @@ describe('POST /api/referrals - a referrer does not need a place', () => {
   }
 
   test('stores the class it was logged with', async () => {
-    const res = await post({ person_id: 2, referral_date: '2026-08-01', notes: 'n', class: 'Private Pay' });
+    const res = await post({ person_id: 2, referral_date: '2026-08-01', notes: 'n', class: 'private_pay' });
     assert.equal(res.status, 201);
     const row = await res.json();
-    assert.equal(row.class, 'Private Pay');
+    assert.equal(row.class, 'private_pay');
+  });
+
+  // rotation-spec.md §3.7: exactly three payer sources, stored as keys.
+  test('rejects a class outside the three payer sources', async () => {
+    const res = await post({ person_id: 2, referral_date: '2026-08-01', notes: 'n', class: 'Medicare' });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /private_pay/);
+  });
+
+  test('rejects an out-of-list class on edit too, leaving the stored one alone', async () => {
+    const created = await (await post({ person_id: 2, referral_date: '2026-08-01', notes: 'n', class: 'va' })).json();
+    const res = await patch(created.id, { class: 'PRIV' });
+    assert.equal(res.status, 400);
+    const row = await testKnex('referrals').where({ id: created.id }).first();
+    assert.equal(row.class, 'va', 'a rejected edit must not have written anything');
   });
 
   test('a referral logged without a class stores null, not an empty string', async () => {
@@ -191,34 +206,28 @@ describe('POST /api/referrals - a referrer does not need a place', () => {
   test('class can be set and cleared on an existing referral', async () => {
     const created = await (await post({ person_id: 2, referral_date: '2026-08-03', notes: 'n' })).json();
 
-    const set = await patch(created.id, { class: 'Medicaid' });
+    const set = await patch(created.id, { class: 'medicaid_waiver' });
     assert.equal(set.status, 200);
-    assert.equal((await set.json()).class, 'Medicaid');
+    assert.equal((await set.json()).class, 'medicaid_waiver');
 
     const cleared = await patch(created.id, { class: '' });
     assert.equal((await cleared.json()).class, null, 'clearing stores null, not an empty string');
   });
 
   test('a PATCH that omits class leaves the existing one alone', async () => {
-    const created = await (await post({ person_id: 2, referral_date: '2026-08-04', notes: 'n', class: 'VA' })).json();
+    const created = await (await post({ person_id: 2, referral_date: '2026-08-04', notes: 'n', class: 'va' })).json();
     const res = await patch(created.id, { notes: 'edited note' });
     const row = await res.json();
     assert.equal(row.notes, 'edited note');
-    assert.equal(row.class, 'VA', 'an unrelated edit must not wipe the payer source');
+    assert.equal(row.class, 'va', 'an unrelated edit must not wipe the payer source');
   });
 
-  test('GET /classes lists the distinct values on file, skipping blanks', async () => {
-    await post({ person_id: 2, referral_date: '2026-08-05', notes: 'n', class: 'Medicare' });
-    await post({ person_id: 2, referral_date: '2026-08-06', notes: 'n', class: 'Medicare' }); // duplicate
-    await post({ person_id: 2, referral_date: '2026-08-07', notes: 'n' });                    // null
-
+  test('GET /classes is the fixed three-value list, in value order', async () => {
     const res = await fetch(`${baseUrl}/api/referrals/classes`);
     assert.equal(res.status, 200);
     const list = await res.json();
-    assert.ok(list.includes('Medicare'), 'a used class is offered');
-    assert.equal(list.filter((c) => c === 'Medicare').length, 1, 'offered once, not per referral');
-    assert.ok(!list.includes(null) && !list.includes(''), 'blanks are never suggested');
-    assert.deepEqual([...list].sort(), list, 'returned in sorted order');
+    assert.deepEqual(list.map((c) => c.key), ['private_pay', 'va', 'medicaid_waiver']);
+    assert.equal(list[0].label, 'Private pay');
   });
 
   test("'classes' is not swallowed as a referral id", async () => {

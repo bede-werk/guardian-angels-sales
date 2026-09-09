@@ -1,9 +1,10 @@
 // Tunables for the route-planning scoring engine (services/schedulingEngine.js).
-// Plain module, not a DB table - matches this codebase's existing convention
-// for tunables (see scheduler.js's DEFAULT_VISIT_MINUTES etc). NEGLECT_MULTIPLIER
-// and CADENCE_DAYS are the two values most likely to want live editing later;
-// keeping them as named constants here means a future settings-table phase can
-// lift them out without touching the engine itself.
+// Plain module whose values the settings page (services/settings.js) mutates
+// in place - read them at call time, never destructure at require time.
+//
+// 2026-09-04: NEGLECT_MULTIPLIER and EXPLORATION_AGING_DAYS are gone with the
+// tiers they tuned (rotation-spec.md §3.3). ZONE_WEIGHT_BASE and
+// PRIVATE_PAY_BUMP_SHARE arrived with the rotation.
 
 module.exports = {
   // Target days between visits, by capacity level x relationship level.
@@ -25,11 +26,20 @@ module.exports = {
   FATIGUE_THRESHOLD: 4,
   FATIGUE_MULTIPLIER: 1.5,
 
-  // A verified/adjusted place jumps into the priority (rescue) tier once it's
-  // this many times past its own (possibly fatigue-stretched) cadence - real
-  // measured neglect overriding an exploration guess. Rescue is urgency-based
-  // only, never capacity-based (see schedulingEngine.js's rankKey).
-  NEGLECT_MULTIPLIER: 2,
+  // ROTATION (2026-09-04, rotation-spec.md §3.4). When no promise is due, a
+  // day's zone is the region with the most due work in it, where one due
+  // place is worth ZONE_WEIGHT_BASE / its cadence: at 90, a due Weekly place
+  // weighs 12.9, a due Every-3-weeks place 4.3, a due Quarterly place 1. The
+  // ratio between cadences is what matters, not the absolute number - a due
+  // Weekly place is worth about thirteen due Quarterly ones under any base.
+  ZONE_WEIGHT_BASE: 90,
+
+  // ROTATION (rotation-spec.md §3.7). A place whose trailing-year referrals
+  // are at least this share private pay (with at least
+  // MEASURED_MIN_REFERRAL_COUNT classified) moves up one capacity row in the
+  // ranker, the same mechanism as a Key account. Quality changes how OFTEN
+  // we go; it never changes the capacity count itself.
+  PRIVATE_PAY_BUMP_SHARE: 0.5,
 
   // Tunables for services/capacity.js (capacity-computation-spec.md). Single
   // scale across every category - see the spec's §4 for why per-category
@@ -97,21 +107,25 @@ module.exports = {
     occasional: 0,
   },
 
-  // How many all-star places the book is meant to hold (see migration
-  // 20260824000000 and schedulingEngine.js's bumpCapacityLevel). An all-star
-  // is one of the handful of places that matter most. It exists because
-  // capacity is a pure count and cannot see the low-volume, high-value source
-  // - but it is not restricted to those: an already-high-capacity all-star is
-  // a normal, expected case where the bump simply has nothing left to give.
+  // How many KEY ACCOUNTS the book is meant to hold (schedulingEngine.js's
+  // bumpCapacityLevel). A key account is one of the handful of places we have
+  // decided to invest in regardless of what the numbers say yet. It exists
+  // because capacity is a pure count and cannot see the low-volume,
+  // high-value source - but it is not restricted to those: an
+  // already-high-capacity key account is a normal, expected case where the
+  // bump simply has nothing left to give.
   //
-  // This is a SOFT target, deliberately (Bede's call). Nothing refuses to
-  // set the 26th; the UI shows the live count against this number and warns
-  // past it. The number is the point, not the enforcement: a flag with no
-  // sense of scarcity drifts until it means nothing, which is exactly how the
-  // ⭐ Priority flag this replaced died. 25 comes from Bede's own read on
-  // homecare - you need ~20 genuine all-star sources and the rest are
-  // ordinary.
-  ALL_STAR_TARGET: 25,
+  // 6, down from 25 when this was called all-star (renamed 2026-09-04,
+  // migration 20260904020000). Bede's number: 'I think there are only going
+  // to be six key accounts or so.' The old name had drifted toward 'a place
+  // that is doing well', which 22 places can be; six is a decision.
+  //
+  // This is a SOFT target, deliberately. Nothing refuses to set the 7th; the
+  // UI shows the live count against this number and warns past it. The number
+  // is the point, not the enforcement: a flag with no sense of scarcity
+  // drifts until it means nothing, which is exactly how the ⭐ Priority flag
+  // two renames ago died.
+  KEY_ACCOUNT_TARGET: 6,
 
   // Our own referral throughput only counts as a measured floor once there's
   // enough of it to not be noise - small counts over a short window are
@@ -177,11 +191,4 @@ module.exports = {
   ],
   CATEGORY_CAPACITY_SEED_DEFAULT: 'low', // spec §6.5's explicit DEFAULT - deliberately more conservative than the migration's 'medium' fallback, since this now governs live ranking, not a one-time backfill guess
 
-  // EXPLORATION tier starvation guard (spec §8.2, step 7). Every
-  // EXPLORATION_AGING_DAYS a place spends waiting (see
-  // places.exploration_eligible_since) pulls its explorationRank down by 1,
-  // so a low-capacity/never-verified place doesn't sit at the bottom of the
-  // tier forever - it eventually climbs to rank 0 on wait time alone. Single
-  // named tuning knob per the spec, ship as specced.
-  EXPLORATION_AGING_DAYS: 90,
 };

@@ -251,6 +251,10 @@ export default function VisitLogModal({ visit, placeId, placeName, initialPerson
   // string here on purpose (a string 'false' is truthy and would silently
   // qualify a place meant to be excluded).
   const [refersToHomecare, setRefersToHomecare] = useState('');
+  // "Couldn't ask" (rotation-spec.md §3.5) - a third complete answer that
+  // writes nothing. The visit still counts and resets the place's clock, so
+  // the place comes back on its cadence rather than at the top of a queue.
+  const [couldNotAsk, setCouldNotAsk] = useState(false);
 
   // The notice lives at the bottom of the form now, right above Save - but
   // this form routinely scrolls past a full screen (encounters, commitments,
@@ -442,11 +446,21 @@ export default function VisitLogModal({ visit, placeId, placeName, initialPerson
 
   // Every encounter has to say what happened - an unanswered one would be
   // scored at the model's unknown-outcome floor, silently under-crediting it.
+  // A pre-qualification visit at a place nobody has declared has ONE job -
+  // ask the question - so completing it requires one of the three answers
+  // (rotation-spec.md §3.5). The server enforces the same rule; this is what
+  // stops the rep discovering it at the save. Any other visit type, and any
+  // place already declared, is unaffected.
+  const preQualAnswerRequired =
+    needsPreQual && form.visit_type === 'pre_qualification' && place?.capacity?.confidence === 'unknown';
+  const preQualAnswered = couldNotAsk || refersToHomecare !== '';
+
   const canSave =
     !loadingTrip &&
     form.notes.trim() &&
     encounters.length > 0 &&
-    encounters.every((e) => detailFor(e.key).outcome);
+    encounters.every((e) => detailFor(e.key).outcome) &&
+    (!preQualAnswerRequired || preQualAnswered);
 
   // Ticking a kind of person met. "Nobody" is mutually exclusive with
   // everything else - "I met nobody AND the receptionist" is a contradiction -
@@ -558,6 +572,9 @@ export default function VisitLogModal({ visit, placeId, placeName, initialPerson
       // valuable pre-qual outcome there is, since it takes the place out of
       // the rotation. The server writes an observation on either signal.
       if (needsPreQual && refersToHomecare !== '') payload.capacity_refers_to_homecare = refersToHomecare === 'yes';
+      // Tells the server the question was put and went unanswered, so the
+      // required-answer check passes without writing an observation.
+      if (couldNotAsk) payload.capacity_could_not_ask = true;
       if (conflicts.length > 0) payload.force = true; // "Save anyway" - re-submit past the warnings already shown
       let saved;
       if (isEditing) {
@@ -900,7 +917,7 @@ export default function VisitLogModal({ visit, placeId, placeName, initialPerson
                       size="small"
                       variant={refersToHomecare === 'yes' ? 'primary' : 'secondary'}
                       title="They refer to homecare. Tell us roughly how often below."
-                      onClick={() => setRefersToHomecare(refersToHomecare === 'yes' ? '' : 'yes')}
+                      onClick={() => { setRefersToHomecare(refersToHomecare === 'yes' ? '' : 'yes'); setCouldNotAsk(false); }}
                     >
                       Yes
                     </Button>
@@ -908,12 +925,29 @@ export default function VisitLogModal({ visit, placeId, placeName, initialPerson
                       size="small"
                       variant={refersToHomecare === 'no' ? 'primary' : 'secondary'}
                       title="They do not refer to homecare at all. The route planner will stop proposing this place; you can still plan a visit here by hand."
-                      onClick={() => setRefersToHomecare(refersToHomecare === 'no' ? '' : 'no')}
+                      onClick={() => { setRefersToHomecare(refersToHomecare === 'no' ? '' : 'no'); setCouldNotAsk(false); }}
                     >
                       No
                     </Button>
+                    <Button
+                      size="small"
+                      variant={couldNotAsk ? 'primary' : 'secondary'}
+                      title="You couldn't put the question this time. Nothing is recorded, the visit still counts, and the place comes back on its normal cadence."
+                      onClick={() => { setCouldNotAsk((v) => !v); setRefersToHomecare(''); }}
+                    >
+                      Couldn&rsquo;t ask
+                    </Button>
                   </div>
-                  {refersToHomecare === 'no' ? (
+                  {preQualAnswerRequired && !preQualAnswered && (
+                    <p className="tiny" style={{ margin: '0 0 8px', color: 'var(--mauve)' }}>
+                      This is a pre-qualification visit, so it needs one of these three answers before you can save it.
+                    </p>
+                  )}
+                  {couldNotAsk ? (
+                    <p className="tiny muted" style={{ margin: 0 }}>
+                      Nothing recorded. {place.name || 'This place'} stays unqualified and comes back on its normal cadence.
+                    </p>
+                  ) : refersToHomecare === 'no' ? (
                     <p className="tiny muted" style={{ margin: 0 }}>
                       This takes {place.name || 'the place'} out of the route planner. You can still plan a visit here by hand,
                       and we&rsquo;ll ask again in a year.

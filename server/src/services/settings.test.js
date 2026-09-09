@@ -66,7 +66,7 @@ describe('coerce - numbers', () => {
   test('rejects a fraction where a whole number is required', () => {
     assert.throws(() => coerce(field('scheduling.HARD_FLOOR_DAYS'), 5.5), /whole number/);
     // ...but allows one where the field is declared as a plain number
-    assert.equal(coerce(field('scheduling.NEGLECT_MULTIPLIER'), 2.5), 2.5);
+    assert.equal(coerce(field('scheduling.FATIGUE_MULTIPLIER'), 2.5), 2.5);
   });
 
   test('rejects text and NaN rather than storing a broken number', () => {

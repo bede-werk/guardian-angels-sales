@@ -53,7 +53,7 @@ const SECTIONS = [
     title: 'Visit Cadence',
     icon: '🔁',
     blurb:
-      'How often a place should be visited, and when the planner is allowed to override that. This is the core of the route planner: every place is scored on how far past its target cadence it has drifted, and the ones that have drifted furthest get proposed first.',
+      'How often each place should be visited. This is the core of the route planner: every place has a cadence from this table and a next-due date counted from its last visit (or from the day it entered the book, if nobody has been yet). A day is built from what is due - shortest cadence first, then most overdue - and topped up with whatever nearby is closest to coming due. The cadence is also the name a place wears in the app: Weekly, Every 3 weeks, Monthly, Quarterly.',
     groups: [
       {
         id: 'cadence-table',
@@ -80,16 +80,12 @@ const SECTIONS = [
       {
         id: 'cadence-guardrails',
         title: 'Guardrails',
-        blurb: 'Two hard limits that sit on top of the cadence table: one stops the planner visiting somewhere too soon, the other lets genuinely neglected places jump the queue.',
+        blurb: 'One hard limit that sits on top of the cadence table: it stops the planner visiting somewhere too soon.',
         fields: [
           { key: 'scheduling.HARD_FLOOR_DAYS', label: 'Minimum days between visits', unit: 'days', type: 'integer', min: 0, max: 90,
-            help: 'A place visited within this many days is never proposed again, no matter how high it scores. It is also what triggers the "you were just here" warning when you plan or log a visit by hand.',
+            help: 'A place visited within this many days is never proposed again, no matter how overdue it reads. It is also what triggers the "you were just here" warning when you plan or log a visit by hand.',
             raise: 'Fewer repeat visits to the same place, and more warnings when you plan one manually.',
             lower: 'The planner is free to send you back sooner. Set to 0 to remove the floor entirely.' },
-          { key: 'scheduling.NEGLECT_MULTIPLIER', label: 'Overdue rescue multiplier', unit: 'x cadence', type: 'number', min: 1, max: 10, step: 0.1,
-            help: 'How far past its own target cadence a place has to drift before it is treated as endangered and jumps ahead of everything except commitments. At 2, a place with a 21-day cadence gets rescued once it hits 42 days since the last visit.',
-            raise: 'The rescue tier fires later and less often, so the planner sticks closer to plain cadence order.',
-            lower: 'More places get flagged as endangered, and the planner spends more of each day on rescues than on new opportunity.' },
         ],
       },
       {
@@ -112,14 +108,14 @@ const SECTIONS = [
         ],
       },
       {
-        id: 'cadence-exploration',
-        title: 'Exploration Starvation Guard',
-        blurb: 'Places that have never been pre-qualified sit in their own tier, ordered by best guess at their potential. This stops the least promising of them waiting forever.',
+        id: 'cadence-zone',
+        title: 'Choosing the Day\'s Area',
+        blurb: 'When no promise is due, a day goes to the part of town with the most due work in it. Each due place counts for this number divided by its cadence, so a due Weekly place weighs about thirteen times a due Quarterly one. The Somewhere Else control on a proposed day still overrides the pick.',
         fields: [
-          { key: 'scheduling.EXPLORATION_AGING_DAYS', label: 'Exploration ageing period', unit: 'days', type: 'integer', min: 1, max: 3650,
-            help: 'Every time a never-pre-qualified place waits this long, it climbs one rank inside the exploration tier. Eventually even a low-guess place reaches the top on wait time alone.',
-            raise: 'Unpromising places wait much longer before the planner gets to them.',
-            lower: 'The exploration tier churns faster and low-guess places surface sooner.' },
+          { key: 'scheduling.ZONE_WEIGHT_BASE', label: 'Area weight base', unit: 'points', type: 'integer', min: 1, max: 3650,
+            help: 'A due place is worth this many points divided by its cadence in days. At 90: a due Weekly place scores 12.9, Every 3 weeks scores 4.3, Quarterly scores 1. Only the ratio between cadences matters, so this rarely needs touching.',
+            raise: 'No change to which area wins - every place scales together.',
+            lower: 'No change to which area wins - every place scales together.' },
         ],
       },
     ],
@@ -497,6 +493,23 @@ const SECTIONS = [
     blurb: 'How referral activity is summarised on people and places. Everything here is derived live from the referral records; nothing is stored or needs upkeep.',
     groups: [
       {
+        id: 'ref-payer-mix',
+        title: 'Payer Mix',
+        blurb: 'Referrals carry a payer source: private pay, VA, or Medicaid waiver. A place whose referrals over the last year are mostly private pay is visited on a shorter cadence - one capacity row up, the same lift a Key account gets. Capacity itself stays a plain count; quality changes how often you go, not what the place is said to send.',
+        fields: [
+          { key: 'scheduling.PRIVATE_PAY_BUMP_SHARE', label: 'Private-pay share for the cadence lift', unit: 'share', type: 'number', min: 0, max: 1, step: 0.05,
+            help: 'The share of a place\'s classified referrals over the trailing year that must be private pay for it to move up a capacity row in the planner. At 0.5, a place sending 3 private-pay and 2 waiver referrals qualifies; 2 and 3 does not. Needs at least the "Minimum referrals" count from the Capacity section before it applies at all.',
+            raise: 'Fewer places earn the lift; only the strongly private-pay ones move up.',
+            lower: 'More places earn the lift. At 0 every place with enough classified referrals moves up a row.' },
+          { key: 'referrals.CLASS_WEIGHT.private_pay', label: 'Private pay weight', unit: 'x', type: 'number', min: 0, max: 5, step: 0.05,
+            help: 'What a private-pay referral is worth in the Top Referrers ordering and the "value" figure. The other two are relative to this one, so leaving it at 1 keeps the numbers readable.' },
+          { key: 'referrals.CLASS_WEIGHT.va', label: 'VA weight', unit: 'x', type: 'number', min: 0, max: 5, step: 0.05,
+            help: 'What a VA referral is worth relative to private pay.' },
+          { key: 'referrals.CLASS_WEIGHT.medicaid_waiver', label: 'Medicaid waiver weight', unit: 'x', type: 'number', min: 0, max: 5, step: 0.05,
+            help: 'What a Medicaid waiver referral is worth relative to private pay.' },
+        ],
+      },
+      {
         id: 'ref-window',
         title: 'Recent Activity Window',
         fields: [
@@ -515,8 +528,18 @@ const SECTIONS = [
     title: 'Dashboard',
     icon: '📊',
     blurb:
-      'How much of each list the five dashboard cards show. Nothing here changes what the planner does or how anything is scored - these only decide how much fits on the screen at once.',
+      'How much of each list the dashboard cards show. Nothing here changes what the planner does or how anything is scored - these only decide how much fits on the screen at once.',
     groups: [
+      {
+        id: 'dash-due-now',
+        title: 'Due Now',
+        blurb:
+          'The card that lists which places are due on their cadence today, across every rep - the pool is shared, so it is the same list for everyone. The counts by cadence are never capped; only the rows drawn are.',
+        fields: [
+          { key: 'dashboard.DUE_NOW_LIMIT', label: 'Most rows to list', unit: 'rows', type: 'integer', min: 1, max: 100,
+            help: 'How many due places the card lists, in the same order the route planner would propose them. The counts above the list always cover everything.' },
+        ],
+      },
       {
         id: 'dash-commitments',
         title: 'Commitments Due',

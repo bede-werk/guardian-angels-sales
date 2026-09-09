@@ -14,6 +14,11 @@ import ResolvedVisitDetailModal from './ResolvedVisitDetailModal';
 import ReferralDetailModal from './ReferralDetailModal';
 import ReferralModal from './ReferralModal';
 import { getCurrentPosition } from '../geolocation';
+import { useTunables } from '../hooks/useTunables';
+import { DueChip, CategoryChip } from './ui/Chip';
+import { whyLine, whatLine } from '../rotation';
+import PayerMix from './ui/PayerMix';
+import { REFERRAL_CLASS_LABELS } from '../api';
 
 // The five things the dashboard answers, in the order it answers them
 // (2026-08-18, replacing the old two-card "completed this week + never
@@ -165,6 +170,9 @@ export default function Dashboard({ date, userId, onNavigateToPlanner }) {
   const [reopeningDay, setReopeningDay] = useState(false); // true while a day's visits are being pulled back into an editable Route Planner draft
   const [deletingDay, setDeletingDay] = useState(false); // true while a day's planned visits are being discarded
   const [todayActionError, setTodayActionError] = useState(null); // inline banner for the Edit/Discard actions below - same shape as VisitsCalendar's actionError
+  const [planningToday, setPlanningToday] = useState(false); // true while "Plan Today from Here" is locating + generating
+  const tunables = useTunables();
+  const defaultHoursPerDay = tunables['planning.DEFAULT_HOURS_PER_DAY'];
 
   // The Today card's "Next visit" only has a narrow stop shape (see
   // routes/dashboard.js's select) - not the full visit UpcomingVisitDetailModal
@@ -248,7 +256,11 @@ export default function Dashboard({ date, userId, onNavigateToPlanner }) {
   if (error) return <div className="error-banner">{error}</div>;
   if (!data) return <div className="loading">Loading dashboard…</div>;
 
-  const { today, this_week: week, commitments_due: due, recent_referrals: referrals, top_referral_partners: partners } = data;
+  const { today, this_week: week, commitments_due: due, recent_referrals: referrals, top_referral_partners: partners, due_now: dueNow } = data;
+  // "Nothing was ever scheduled today" vs "today is finished" are different
+  // facts now (rotation-spec.md §8): the first gets the rotation's due count
+  // and a way onto the road; the second gets the quiet finished line.
+  const nothingPlannedToday = today.total === 0;
   // Not-yet-completed stops, in route order. This is what the count tile
   // and the Navigate link actually track (both 2026-08-18): a stop that's
   // already been logged has nothing left to count or drive to.
@@ -286,6 +298,31 @@ export default function Dashboard({ date, userId, onNavigateToPlanner }) {
       return false;
     } finally {
       setReopeningDay(false);
+    }
+  }
+
+  // Plan Today from Here (rotation-spec.md §8): current location, today's
+  // date, the default hours, generate, and hand off to the Route Planner
+  // with the proposal open. If the rep already has a draft in progress it
+  // is theirs to finish - hand off without generating, rather than replace
+  // a proposal they may have been editing.
+  async function planToday() {
+    setTodayActionError(null);
+    setPlanningToday(true);
+    try {
+      const existing = await api.scheduleDrafts.active();
+      if (!existing) {
+        const loc = await getCurrentPosition();
+        await api.scheduleDrafts.generate({
+          homeBase: { lat: loc.lat, lng: loc.lng },
+          days: [{ date: today.date, hoursPerDay: defaultHoursPerDay }],
+        });
+      }
+      onNavigateToPlanner();
+    } catch (e) {
+      setTodayActionError(e.message);
+    } finally {
+      setPlanningToday(false);
     }
   }
 
@@ -362,6 +399,19 @@ export default function Dashboard({ date, userId, onNavigateToPlanner }) {
                   caption, so the "Next visit" label doesn't show for either. */}
               {upNext ? (
                 <StopLine label="Next visit" stop={upNext} onOpenVisit={openVisit} loading={visitLoading} />
+              ) : nothingPlannedToday && dueNow ? (
+                <div className="dash-nothing-planned">
+                  <div className="muted">
+                    Nothing planned yet · <strong>{dueNow.due}</strong> {dueNow.due === 1 ? 'place' : 'places'} due
+                    {dueNow.promises > 0 && <> · <strong>{dueNow.promises}</strong> {dueNow.promises === 1 ? 'promise' : 'promises'} due</>}
+                  </div>
+                  <div className="row" style={{ gap: 8, marginTop: 8, alignItems: 'center' }}>
+                    <Button onClick={planToday} disabled={planningToday} title="Use your current location, today's date and the default hours to build a proposal, and open it in the Route Planner">
+                      {planningToday ? 'Planning…' : 'Plan Today from Here'}
+                    </Button>
+                    <button type="button" className="link-button tiny" onClick={onNavigateToPlanner}>Plan other days</button>
+                  </div>
+                </div>
               ) : (
                 <div className="muted">Nothing left for today</div>
               )}
@@ -391,6 +441,53 @@ export default function Dashboard({ date, userId, onNavigateToPlanner }) {
             placement/wording pattern as VisitsCalendar's own actionError. */}
         {todayActionError && <div className="error-banner dash-today-action-error">{todayActionError}</div>}
       </div>
+
+      {/* ------------------------------------------------ 1b. Due now */}
+      {/* The rotation's own answer to "where should anyone go" - org-wide,
+          because the pool is shared (rotation-spec.md §0/§8). Counts are by
+          cadence label and never capped; the rows are the first N in the
+          exact order the planner would propose them. Quarterly places that
+          are not due show as a count with their date, not hidden: there is
+          no rescue for them by design, and that should be visible. */}
+      {dueNow && (
+        <div className="card">
+          <div className="card-head">
+            <h2>Due Now</h2>
+            <span className="muted tiny">every rep · {dueNow.due + dueNow.promises} due · {dueNow.fill} not yet</span>
+          </div>
+          <div className="card-body">
+            {dueNow.promises + dueNow.due === 0 ? (
+              <EmptyState compact message="Nothing is due. Every place is inside its cadence." />
+            ) : (
+              <>
+                <div className="dash-week-numbers">
+                  {dueNow.promises > 0 && <div><strong>{dueNow.promises}</strong> <span className="muted tiny">{dueNow.promises === 1 ? 'promise' : 'promises'}</span></div>}
+                  {dueNow.by_label.map((b) => (
+                    <div key={b.label}><strong>{b.count}</strong> <span className="muted tiny">{b.label}</span></div>
+                  ))}
+                </div>
+                <ul className="list dash-due-list">
+                  {dueNow.items.map((item) => (
+                    <li key={item.place_id} className="hover-row" style={{ cursor: 'pointer' }} title="View this place" onClick={() => setSelectedPlaceId(item.place_id)}>
+                      <div className="tag-list" style={{ alignItems: 'center' }}>
+                        <div className="name">{item.name}</div>
+                        <DueChip band={item.explain?.band} />
+                        <CategoryChip category={item.category} />
+                        <span className="muted tiny">{item.region}</span>
+                      </div>
+                      <div className="rotation-why">{whyLine(item.explain)}</div>
+                      <div className="rotation-what">{whatLine(item.explain)}</div>
+                    </li>
+                  ))}
+                </ul>
+                {dueNow.promises + dueNow.due > dueNow.items.length && (
+                  <div className="muted tiny" style={{ marginTop: 6 }}>Showing the first {dueNow.items.length} of {dueNow.promises + dueNow.due}. The Route Planner works through the rest.</div>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       <div className="dash-row">
 
@@ -529,7 +626,14 @@ export default function Dashboard({ date, userId, onNavigateToPlanner }) {
         <div className="card">
           <div className="card-head">
             <h2>Recent Referrals</h2>
-            <span className="muted tiny">most recent first</span>
+            {/* Where the recent business actually came from - partners vs our
+                own phone (rotation-spec.md §3.8). While call-ins are most of
+                it, this is the number worth seeing every day. */}
+            <span className="muted tiny">
+              {referrals.recent_total > 0
+                ? `${referrals.recent_total} in ${referrals.window_days}d · ${referrals.recent_partner} from partners · ${referrals.recent_internal} call-ins`
+                : 'most recent first'}
+            </span>
           </div>
           <div className="card-body">
             {referrals.items.length === 0 ? (
@@ -539,8 +643,13 @@ export default function Dashboard({ date, userId, onNavigateToPlanner }) {
                 {referrals.items.map((r) => (
                   <li key={r.id} className="stop hover-row" onClick={() => setViewingReferral(r)}>
                     <div className="main" style={{ flex: '1 1 40%' }}>
-                      <div className="name tiny">{r.referral_date ? formatDate(r.referral_date) : 'No date'}</div>
-                      <div className="meta">Referred by {r.person_name || 'a former contact'}</div>
+                      <div className="name tiny">
+                        {r.referral_date ? formatDate(r.referral_date) : 'No date'}
+                        {r.class && <span className="muted"> · {REFERRAL_CLASS_LABELS[r.class] || r.class}</span>}
+                      </div>
+                      <div className="meta">
+                        {r.internal ? 'Call-in' : `Referred by ${r.person_name || 'a former contact'}`}
+                      </div>
                     </div>
                     {r.notes && (
                       <div
@@ -561,7 +670,7 @@ export default function Dashboard({ date, userId, onNavigateToPlanner }) {
         <div className="card">
           <div className="card-head">
             <h2>Top Referrers</h2>
-            <span className="muted tiny">by referrals sent, all time</span>
+            <span className="muted tiny">by referral value, all time</span>
           </div>
           <div className="card-body">
             {partners.items.length === 0 ? (
@@ -576,6 +685,10 @@ export default function Dashboard({ date, userId, onNavigateToPlanner }) {
                       <div className="meta">
                         {[p.person_title, p.place_name || 'No place on file', p.city].filter(Boolean).join(' · ')}
                       </div>
+                      {/* Two people with the same count are not worth the
+                          same; the bar is what shows it. Lifetime mix here,
+                          matching the lifetime count beside it. */}
+                      <PayerMix compact mix={{ ...p.mix, classified: p.mix.private_pay + p.mix.va + p.mix.medicaid_waiver, unclassified: 0 }} />
                     </div>
                     <div className="actions partner-score">
                       <span className="partner-count">{p.lifetime_referrals}</span>
