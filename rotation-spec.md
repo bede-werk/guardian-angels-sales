@@ -5,6 +5,7 @@ Status: **BUILT 2026-09-04**, all five phases of §12, against the live book. 74
 Companion to: capacity-computation-spec.md (one cadence axis), HANDOFF.md §16 (the other), §11 Place Commitments, §20 Manual Visit Planning
 Replaces: the four-tier lexicographic ranker in `services/schedulingEngine.js` (COMMITMENT > ENDANGERED > EXPLORATION > MAINTENANCE), the `Infinity` urgency rule for never-visited places, the EXPLORATION aging guard, and zone-by-top-candidate in `services/scheduleGenerator.js`
 Also folds in: referral payer class as a real field, the internal-place flag, the all-star → Key account rename, the dashboard's "what is due" surface
+Amended by: **focus-lists-spec.md (built 2026-12-10)**. It adds a fourth band (a rep's due focus places, between Promise and Due), a per-place focus cadence, a new eligibility reason, and a new zone rule, and turns Key account back into a display-only All-star. Sections it changes are marked **[amended]** below; read that spec alongside this one.
 
 ## 0. Decisions already made (do not reopen)
 
@@ -13,12 +14,12 @@ Every one of these was put to Bede on 2026-09-03/04 and answered. They are const
 | Decision | Answer |
 |---|---|
 | Model | A rotation of due dates. Commit to it, not a cap-and-see trial. |
-| Pool | One shared pool. No per-rep territory or ownership, ever. Any rep goes anywhere that is due. **Superseded 2026-12-10 (draft, not built): per-rep focus lists over a shared pool - see focus-lists-spec.md.** |
+| Pool | One shared pool. No per-rep territory or ownership, ever. Any rep goes anywhere that is due. **[amended] Superseded 2026-12-10: each rep has a focus list of about 10 places, visited first, over a shared pool of everything else. Built; see focus-lists-spec.md.** |
 | Tier source | Estimated from capacity × relationship until verified, exactly as now. No upfront work for the reps. |
 | Tier names | Not A/B/C. The name is the cadence, spelled out from the number (§3.1). |
 | Order among due places | Most important cadence first, then most overdue within it. **Not** pure overdue ratio. |
 | Low tier | No rescue beyond nearby fill. "If a place doesn't really refer, it should be almost zero priority." |
-| The flag | Renamed **Key account**. Roughly six expected, not 25. |
+| The flag | Renamed **Key account**. Roughly six expected, not 25. **[amended] 2026-12-10: renamed again to All-star, display only, no cadence effect, no target; the 22 flagged places were cleared. See focus-lists-spec.md §3.5.** |
 | Referral classes | Exactly three payer sources, in value order: Private pay > VA > Medicaid waiver. The four legacy `Med.` rows are waiver. |
 | Guardian Angels | Stays in the app, flagged internal. Never proposed, never scored, referrals still tracked. |
 | Targets | None. No quotas, no weekly goal, no streaks. The dashboard pulls; it never pushes. |
@@ -86,6 +87,8 @@ Use capacity.js's `toDateOnly` for the timestamp (better-sqlite3 returns a bare 
 
 ### 3.3 Bands
 
+> **[amended] 2026-12-10:** four bands now: Promise, **Focus** (a due place on this rep's own focus list), Due, Fill. `TIERS = { PROMISE: 0, FOCUS: 1, DUE: 2, FILL: 3 }`. Focus and Due share the within-band key below. A focus place uses the cadence set on its list entry instead of the table, with no bump and no fatigue stretch, and another rep's focus places are never proposed (`focus_elsewhere`). See focus-lists-spec.md §3.1-3.3.
+
 Three, in fixed precedence. Within a band the order is a within-band key; across bands, lower band always wins. `compareRankKeys` stays exactly as it is; only the keys change.
 
 | Band | Membership | Within-band order |
@@ -113,6 +116,8 @@ What stays: `eligibility()` and its precedence (do-not-visit → already planned
 
 ### 3.4 Zone - by due weight, not by the top candidate
 
+> **[amended] 2026-12-10:** the zone is now chosen by **focus** score first (the same sum over this rep's due focus places only), then by the pool's due score below, then by rank order. A due promise still overrides both. See focus-lists-spec.md §3.4.
+
 Today: the day's zone is the region of `ranked[0]`. Under the rotation that is still right when a promise is due (band 0 wins the zone, as now, and out-of-zone promises are reported as `droppedCommitments`, unchanged). When no promise is due, the zone is the region that has the most due work in it:
 
 ```
@@ -138,6 +143,8 @@ Changed: the VisitLogModal's pre-qualification block becomes **required** when t
 Today, skipping the question leaves the place `unknown` and, because EXPLORATION ignores last-visit, it is back at the top of the queue six days later. Under the rotation it comes back on its cadence like everything else, so the third answer is safe rather than a trap. The requirement exists so "I forgot" is not the silent default.
 
 ### 3.6 Key account (the all-star rename)
+
+> **[amended] 2026-12-10: none of this section is current.** The flag is `places.is_all_star` again (migration `20261210000000`), every row was cleared (`20261210010000`), the bump and `KEY_ACCOUNT_TARGET` are gone, and the chip reads `⭐ All-star`. It is display only: nothing in the ranker reads it. The places we are actually betting on go on a rep's focus list instead. See focus-lists-spec.md §3.5. Kept below as the record of what shipped on 2026-09-04.
 
 Same mechanism as today's `bumpCapacityLevel`: move the place up one capacity row before the cadence lookup. High stays high. It is a bump, not a band; a Key account that is not yet due is fill like anything else. What changes is the name, the target, and the copy:
 
@@ -352,12 +359,12 @@ Numbered so the build can tick them off. All pure unless marked DB.
 
 ## 11. Explicitly out of scope
 
-- Per-rep territories or account ownership. Rejected. (Reopened 2026-12-10 as focus lists, not full territories - see focus-lists-spec.md.)
+- Per-rep territories or account ownership. Rejected. **[amended] Reopened and built 2026-12-10 as focus lists (about 10 places per rep, over a shared pool), not full territories - see focus-lists-spec.md.**
 - Visit or referral targets, quotas, streaks, "on track" language. Rejected.
 - Any rescue, aging, or promotion for long-cadence places. Rejected; fill is the mechanism.
 - Weighting the capacity *count* by payer class. Capacity's definition is locked; quality changes cadence via the bump, not the number.
 - Changes to the relationship model, the drive-time model, the optimizer, commitments, manual planning, or the Visits/Calendar tabs.
-- Pruning the current 22 all-stars to ~6. Bede's, by hand, after the rename.
+- Pruning the current 22 all-stars to ~6. Bede's, by hand, after the rename. **[amended] 2026-12-10: overtaken - all 22 were cleared when the flag became display-only (focus-lists-spec.md Appendix A).**
 - A "tracking since" date separate from `created_at`. Not needed until a place enters the book long after we started watching it, which has no current case.
 
 ## 12. Build order

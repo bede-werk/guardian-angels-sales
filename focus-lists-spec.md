@@ -1,8 +1,7 @@
 # Focus Lists and All-Stars - Spec
 
 Target: Guardian Angels Sales Scheduler
-Status: **DRAFT 2026-12-10. Not built. Awaiting Bede's sign-off.**
-Before building: **see §12 for which model to use in each phase**. Start a fresh session per phase.
+Status: **BUILT 2026-12-10, Phases 1-5 of §12** (commits 982e1e8, 6eb19e7, 7d21051, f32ed1a, and the docs). **Not deployed: Phase 6 waits for Bede.** Production is still on `main` from 2026-09-02. What was built differs from this document where it is marked **[as built]**; §13 lists every difference in one place.
 Builds on: rotation-spec.md (bands, standing, zone weight, explain). This spec amends rotation-spec.md §0 ("Pool") and §11 ("Per-rep territories or account ownership. Rejected.") and §3.6 (Key account).
 Does not depend on: rotation-cold-start-2026-09-18.md (the Intake band). See §10.
 
@@ -138,7 +137,9 @@ New rule, lexicographic like the promise override:
 2. Otherwise, if this rep has any band-1 (focus) candidates, the zone is the region with the highest **focus** score (`Σ ZONE_WEIGHT_BASE / cadence` over band 1 only).
 3. Otherwise, the zone is the region with the highest **pool due** score (band 2), exactly as today.
 
-Ties break toward the higher band-2 score, then toward the region of the top-ranked candidate. `orderedZones` (the "Somewhere else" menu) sorts by the same pair, focus score then pool score. Once a focus-zone day is packed with its focus stops, it fills with pool due and fill stops **in the same zone**; that falls out of the ordering with no packer change.
+Ties break toward the higher band-2 score, then toward the region of the top-ranked candidate. `orderedZones` (the "Somewhere else" menu) sorts by the same pair, focus score then pool score. Once a focus-zone day is packed with its focus stops, it fills with pool due and fill stops **in the same zone**.
+
+**[as built] The packer did need a change.** This section originally said the fill "falls out of the ordering with no packer change". That was wrong. The optimizer is given the top `MAX_OPTIMIZE_STOPS` (18) candidates for a zone, but a 4-hour day holds about 9, and its budget trim kept whatever came first **on the route**, not whatever ranked highest. Measured on the local book: Lisa's due focus place, Bridge to Better Living, sits at the edge of Southeast Lincoln, was routed last, and lost its day to nine pool stops. `fillDayFromZone` now protects band 0 and band 1 stops (due promises and due focus places): if one is cut, it drops the lowest-ranked unprotected stop and re-solves. `topUpDay` rejects any trial that loses a protected stop. Side effect: a due promise is now **kept** in this case. Before, it was cut and only reported in `droppedCommitments`. `droppedCommitments` still reports a promise that loses out to other promises, or that is out of zone.
 
 ### 3.5 All-star (replaces Key account)
 
@@ -177,6 +178,10 @@ The what-line table is unchanged. It already keys off relationship, capacity and
 ### Migration E - `focus_list_entries`
 
 History, not a single column, per this project's detach-not-delete rule: removing a place from a list closes the entry, it never deletes it. That keeps "what was on Nikki's list in March, and what came off" answerable later, which matters for narrowing to 5-6.
+
+**[as built] `place_id` is nullable, `ON DELETE SET NULL`, with a `place_name` snapshot (Bede's call, 2026-12-10).** The premise below, that places are never deleted, was wrong: `DELETE /api/places/:id` removes the row and detaches its people and visits. `RESTRICT` would have turned deleting any place that had ever been on a list into a 500. Entries now detach the way visits do, and the delete route closes any active entry and refreshes the snapshot in the same transaction (`detachPlaceFromLists`). A detached entry (NULL `place_id`) never collides in the unique index.
+
+As originally specified:
 
 ```
 focus_list_entries
@@ -236,6 +241,7 @@ The add and move writes rely on the partial unique index for the race (two reps 
 | POST | `/api/focus` | `{ place_id, user_id?, move? }` | `user_id` defaults to me; any rep may set another rep's list (§0) |
 | PATCH | `/api/focus/:id` | `{ cadence_days }` | null resets to default |
 | DELETE | `/api/focus/:id` | | closes the entry; never deletes |
+| GET | `/api/focus/place/:placeId` | | **[as built]** `{ focus: { entry_id, user_id, user_name, cadence_days } \| null }`, so the plan and log forms can show the warning before saving |
 
 ### `services/scheduleDraft.js`
 
@@ -266,6 +272,8 @@ The add and move writes rely on the partial unique index for the race (two reps 
 
 `services/manualVisits.js` and the Log a Visit path add an informational tag when the visit's rep is not the focus owner: `On Lisa's focus list`. Same shape and spirit as `crossRepFloorWarning.js`.
 
+**[as built]** The tag is `focusOwnerWarning` on the visit returned by `fetchVisit` (POST `/api/visits`, `/api/visits/manual`, PATCH, GET `/:id`), not in `manualVisits`' `warnings` array. That array is force-gated: anything in it makes the client resend with `force: true`, and this tag must never block. List endpoints do not carry it. In the UI it shows **before** saving, as `FocusOwnerNotice` in Plan a Visit and Log Visit, read from `GET /api/focus/place/:placeId`. The visit detail pop-ups do not show it.
+
 ## 6. Who sees what
 
 | Surface | Runs as | Focus band? |
@@ -289,11 +297,12 @@ The add and move writes rely on the partial unique index for the race (two reps 
 
 ### Route Planner
 
-- `DueChip` gains a fourth value, `focus` → `Focus`. UI_SPEC's decision rule allows extending a family's tints for a new value. The tint is picked at build time and shown to Bede in a screenshot before merge.
+- `DueChip` gains a fourth value, `focus` → `Focus`. UI_SPEC's decision rule allows extending a family's tints for a new value. The tint is picked at build time and shown to Bede in a screenshot before merge. **[as built]** Solid teal with white text (Due's colour, turned up). Shown to Bede 2026-12-10; sign-off pending.
 - ⭐ beside the place name on all-star stops.
 
 ### PlaceDetail
 
+- **[as built]** The Rotation row was never built, so there was nothing to extend. The line, its actions and the flag sit at the top of the **Upcoming Visits** card instead, beside snooze and do-not-visit, and the divider above Commitments now always shows.
 - The Rotation row (rotation-spec.md §8) gains one line: `On Nikki's focus list · Weekly` or `In the shared pool`. On a focus place that said it doesn't refer, the same `Said they don't refer · remove?` line appears beneath it.
 - Actions there: `Add to My Focus List`, or when it is on a list, `Remove from List` and `Move to…`. The cadence dropdown appears here too when the viewer owns the entry.
 - Header: ⭐ All-star toggle.
@@ -390,6 +399,37 @@ Prices at the time of writing (Anthropic API, per million tokens, list cached 20
 4. **UI**: the dashboard card, PlaceDetail, the Places filter and chips, the Route Planner chip, warnings, Settings. Test 12.
 5. **Docs**: rotation-spec.md §0, §3.6, §11 amended to point here; a HANDOFF.md section; the README's "How the app decides where to go" updated.
 6. **Deploy**: production is still on `main` from 2026-09-02, without the rotation. Merge `bede-working` → `main` and redeploy, which runs migrations `20260902000000` through G on production. **Bede's go-ahead required.** Recommended: ship the rotation and this together. The rotation alone would send reps to the 22 Weekly Key accounts until Phase 1 lands.
+
+## 13. As built (2026-12-10)
+
+Phases 1-5 were built on 2026-12-10 against the local database only. Phase 6 (deploy) has not started. Differences from the spec above:
+
+**Changes to the design**
+
+- **[as built] `focus_list_entries.place_id` is nullable, `ON DELETE SET NULL`, with a `place_name` snapshot** (§4). Places can be deleted, so `RESTRICT` would have broken deletion. Bede chose this.
+- **[as built] The packer protects due promises and due focus places** (§3.4). The optimizer's budget trim had cut a due focus place from its own day. This also means a due promise is now kept where it used to be cut and reported.
+- **[as built] `explain.focus` also carries `mine`** (§3.6). The `Nearby · Focus` why line needs to know whether the place is on the viewer's list, not just whether it is on someone's.
+- **[as built] The "On Lisa's focus list" tag is `focusOwnerWarning` on the returned visit**, not an entry in `manualVisits`' force-gated warnings (§5, Warnings). The forms show it before saving via the new `GET /api/focus/place/:placeId`.
+- **[as built] The PlaceDetail focus line lives at the top of Upcoming Visits** (§7), because the Rotation row it was meant to join was never built.
+
+**Small additions**
+
+- Settings dropdowns now send their option's own value. They used to send text, so the numeric `FOCUS_DEFAULT_CADENCE_DAYS` was rejected. The "Ships as" line shows the option's label, which also changes how the other dropdown settings read.
+- The Capacity card no longer says a "don't refer" place is out of the route planner when it is on a focus list.
+- `GET /api/places/:id`'s focus object also carries `default_cadence_days`, so PlaceDetail's cadence dropdown can mark the default.
+- `scripts/rotation-compare.js` defaults to a per-rep before/after focus compare. `--lists FILE` adds hypothetical lists in memory; `--legacy` runs the old compare.
+- `pg-load-from-sqlite`'s table order includes `focus_list_entries`.
+
+**Waiting on Bede**
+
+- **The Phase 3 acceptance check** (§8): assign the first lists, then read `node src/scripts/rotation-compare.js`.
+- **The Focus chip tint**: solid teal.
+- **The remove ✕ on the Focus List card**: built as UI_SPEC Kind 2, as §7 asks. UI_SPEC's own rule says a reversible unlink is Kind 4 (the blue outline ✕). Switching is a one-line change.
+- **The warning only in the plan and log forms**, not in the visit detail pop-ups.
+- **Accepting that due promises are now protected** in packing.
+- **Phase 6**: merge `bede-working` into `main` and redeploy. This runs migrations `20260902000000` through `20261210020000` on production.
+
+**Verification.** 840 tests pass, and the client builds. Every action was clicked through in a real browser as Lisa Marks and Nikki Shasserre against the local book with temporary lists, which were then removed.
 
 ---
 

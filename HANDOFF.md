@@ -80,6 +80,23 @@ legacy `capacity_monthly_referrals`/`capacity_status` columns) that used to be d
 **removed 2026-08-07** once step 7 landed and was verified - nothing ranking-related reads those
 two columns anymore, so there was nothing left for it to bridge to. See §18's "Step 7" subsection.
 
+### 2026-12-10 - Focus lists: each rep's own places come first; All-star is display only (new §28)
+
+Reverses the rotation's "one shared pool, no ownership, ever". Each rep has a **focus list**
+of about 10 places, visited first once due; everything else is the shared pool, ranked by the
+rotation as before. Key account is gone: the flag is `is_all_star` again, display only, and
+all 22 were cleared. Full design: `focus-lists-spec.md`. The gotchas:
+
+1. **Bands are now 0 Promise / 1 Focus / 2 Due / 3 Fill.** Nothing may assume `DUE === 1`.
+2. **The ranker is per-rep now.** Generate, suggestions, the zone menu and the draft view run
+   as the draft owner (`forUserId`). The dashboard's Due Now pool part deliberately runs with
+   no `forUserId`, so its numbers are the same whoever looks.
+3. **The packer protects due promises and due focus places.** Before, the optimizer's budget
+   trim could silently cut them.
+4. **Not deployed.** Production is still on `main` from 2026-09-02, without the rotation.
+
+---
+
 ### 2026-08-30 - Directory default sort reworked, ConfirmDialog retired, watchdog survives a frozen process (new §26)
 
 Four changes, unrelated except that they were in the tree together. §26 has the detail; the
@@ -3046,6 +3063,7 @@ exactly as before. That is now the entire residue of EXPLORATION.
   recent ones into partner vs call-in.
 - **all-star -> Key account** (migration `20260904020000`), target 25 -> **6**.
   Same one-row bump. The 22 places still flagged are Bede's to prune by hand.
+  **Reversed 2026-12-10:** All-star again, display only, all 22 cleared - see §28.
 - **Required pre-qualification answer.** Completing a pre-qualification visit
   at an undeclared place needs Yes+rate, No, or **"Couldn't ask"**. Enforced
   both in `VisitLogModal` and in `routes/visits.js`.
@@ -3078,3 +3096,108 @@ Every 3 weeks), 218 not yet, day one Southeast Lincoln with 9 stops in
 3h51m of a 4h budget. Week one looks much like the old ranker's - the top of
 the book is the same places either way. The difference starts in week two,
 when those places come back on cadence instead of falling to position 244.
+
+## 28. Focus lists, and All-star made display-only (2026-12-10)
+
+Full design: **`focus-lists-spec.md`** at the repo root. Its §13 lists every place the build
+differs from the spec. That document is the reference; this section is the orientation.
+
+### Why
+
+Measured on 2026-12-10 against a migrated copy of production, the top of the rotation was
+the 22 Key accounts, all Weekly, and 17 of them had never sent a referral. The places that
+actually refer sat lower: Bridge to Better Living (15 referrals) was Monthly, Oasis (12) was
+Every 3 weeks. The Key-account bump could not fix this. 20 of the 22 were already high
+capacity, so the bump did nothing for them.
+
+Bede's view: nobody knows yet which 5-6 places will become the real partners. You find out by
+visiting the likely ones and narrowing down. That needs a per-rep, human-chosen, easy-to-change
+list, which the rotation's shared pool could not express.
+
+### The model
+
+- **Focus list.** Each rep has about 10 places (`FOCUS_LIST_TARGET`, soft: warns, never
+  blocks). A place is on **at most one** rep's list, enforced by the partial unique index
+  `focus_one_active_per_place`. Any rep can edit any list; there is no admin role.
+- **Focus cadence.** Each entry has a cadence from 7 / 14 / 21 / 30 days, or `null` for
+  `FOCUS_DEFAULT_CADENCE_DAYS` (Weekly). It **replaces** the capacity × relationship table for
+  that place, with no bumps and no fatigue stretch. The anchor is unchanged: the last completed
+  visit by **anyone**.
+- **Bands** in `services/schedulingEngine.js`:
+
+  | Band | Membership | Ordered by |
+  | --- | --- | --- |
+  | **0 Promise** | a commitment whose date has come | most overdue promise first |
+  | **1 Focus** | due, and on **this rep's** list | shortest cadence first, then most overdue |
+  | **2 Due** | due, in the pool (or on a list, ranked org-wide) | shortest cadence first, then most overdue |
+  | **3 Fill** | not yet due, focus or not | soonest-due first |
+
+  A focus place jumps the line only **once it is due**. A not-yet-due one waits behind due pool
+  places.
+- **Another rep's focus places are never proposed** (`focus_elsewhere` in `eligibility()`,
+  checked after `locked_elsewhere`; a due promise does **not** bypass it). Anyone can still plan
+  or log a visit there by hand. The forms show `On Nikki's focus list` before saving.
+- **"We don't refer" does not remove a focus place.** It skips the `not_qualified` gate and is
+  flagged instead: `Said they don't refer · remove?`. The rep chose it, so the rep decides.
+- **Zone.** A due promise still decides the zone. Otherwise it is the region with the highest
+  **focus** score (`Σ ZONE_WEIGHT_BASE / cadence` over this rep's band 1), then the pool's due
+  score, then rank order. `zoneScores()` in `scheduleGenerator.js`.
+- **All-star** (`places.is_all_star`). "One of our prized places." Any rep sets or clears it
+  from the PlaceDetail header or the place form. **Nothing in the ranker reads it.** The
+  private-pay bump stays.
+
+### Schema
+
+- `20261210000000`: rename `is_key_account` to `is_all_star` (RENAME, no table rebuild).
+- `20261210010000`: clear `is_all_star` on every row, logging each one. Down is a deliberate
+  no-op, so the old list can't come back by accident.
+- `20261210020000`: `focus_list_entries`. History, not a column: removing a place **closes** its
+  entry (`removed_at`, `removed_by`), never deletes it, so "what was on Nikki's list in March"
+  stays answerable. `place_id` is nullable, `ON DELETE SET NULL`, with a `place_name` snapshot.
+  Deleting a place closes its active entry in the same transaction (`detachPlaceFromLists`).
+
+### Where it shows
+
+- **Dashboard:** a `Focus List · <rep>` card above Due Now. Click the name to see a teammate's
+  list. It has the cadence dropdown, a remove ✕, `Add a Place` (with a move prompt for a place
+  on someone else's list), and the place count, visits per week and don't-refer count.
+- **PlaceDetail:** the focus line and its actions at the top of Upcoming Visits; the ⭐ All-star
+  toggle in the header.
+- **Places:** a Focus filter (Mine / Anyone's / Not on a list / a rep) and a `Focus · Lisa` chip.
+- **Route Planner:** a solid-teal `Focus` band chip, and ⭐ on all-star stops.
+- **Settings:** a new Focus Lists section.
+
+API: `GET/POST /api/focus`, `PATCH/DELETE /api/focus/:id`, `GET /api/focus/place/:placeId`;
+`GET /api/places?focus=mine|any|none|<userId>` and `allStar=1`; `due_now.focus` on the
+dashboard.
+
+### Watch out for
+
+- **The packer protects band 0 and band 1.** `fillDayFromZone` drops the lowest-ranked
+  unprotected stop and re-solves until no protected stop is cut. `topUpDay` rejects any trial
+  that loses one. Without this, a due focus place at the edge of its zone was routed last and
+  cut by the budget trim, losing its day to pool stops. The spec had said no packer change was
+  needed; it was wrong. Side effect: a due promise is now kept in that case rather than only
+  reported in `droppedCommitments`.
+- **`forUserId` must be the draft owner**, not the logged-in user, for anything draft-shaped.
+  Drafts already belong to the rep who generates them (`assertOwnsDraft`), so they're the same
+  today, but the draft view's `explainForPlaces` reads `draft.user_id` on purpose.
+- **Focus is a rule about proposals, not a lock.** `commitDay`, manual planning and Log a Visit
+  never check it. Don't add a block there.
+- **`focusOwnerWarning` is not in `manualVisits`' `warnings`.** That array is force-gated, and
+  this tag must never make the client resend with `force: true`.
+- **Settings dropdowns send the option's own value.** `SelectInput` used to send text, which
+  the server rejects for a numeric setting such as `FOCUS_DEFAULT_CADENCE_DAYS`.
+- **`client/src/rotation.js` can't be imported by Node directly** (it has an extensionless
+  `./api` import). `focusRanker.test.js` loads it through a `data:` URL with that import
+  rewritten.
+
+### Verification
+
+840 tests pass, and the client builds. Tests 1-14 of the spec live in
+`services/focusRanker.test.js`, `services/focusLists.test.js`, `routes/focus.test.js`,
+`routes/focusPlanner.test.js`, `routes/dashboard.test.js`, `services/scheduleGenerator.test.js`
+and `db/allStarMigrations.test.js`. Every action was clicked through in a real browser as Lisa
+Marks and Nikki Shasserre with temporary lists. `node src/scripts/rotation-compare.js` prints
+each rep's next five weekdays before and after focus. Bede reads it once the first lists are
+assigned (`--lists FILE` tries hypothetical lists without writing them).
