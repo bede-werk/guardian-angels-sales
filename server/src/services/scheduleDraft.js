@@ -42,6 +42,7 @@ const { payerMixByPlaceId, payerMixFor } = require('./referralMetrics');
 const { getBindingCommitmentsForPlaces, getOutstandingCommitmentsForPlaces } = require('./placeCommitments');
 const { doNotVisitFinding } = require('./doNotVisit');
 const { staleAddressFinding } = require('./staleAddress');
+const { activeFocusByPlace } = require('./focusLists');
 
 // Recognizes a unique-constraint violation across both engines this app runs
 // on (SQLite in dev, Postgres in prod) - see commitDay's per-row insert loop,
@@ -197,12 +198,18 @@ module.exports.partitionCommittableStops = partitionCommittableStops;
 // (date-specific - attached separately, see generateAndPersistDraft/
 // getSuggestions). Reduces multiple queries to one-row-per-place in JS
 // rather than correlated subqueries - more portable across SQLite/Postgres.
-async function buildCandidatePool(db, { today, placeIds = null }) {
+async function buildCandidatePool(db, { today, placeIds = null, forUserId = null }) {
   // placeIds (2026-09-04): restrict the pool to these places. The draft
   // views need standing/explain for a handful of stops on every reload,
   // and computing relationship + capacity for the whole book each time is
   // needless - the shape and every rule are identical, only the WHERE
   // changes. The ranker always takes the full pool.
+  //
+  // forUserId (focus-lists-spec.md §5): whose route this pool is ranked for.
+  // Rides on every candidate next to `focus` so the engine can tell "my focus
+  // place" from "someone else's" without another query. null = org-wide
+  // (dashboard pool counts, Places standing). Attached in Phase 2; the
+  // engine starts reading both in Phase 3.
   const places = placeIds
     ? await db('places').whereIn('id', placeIds).select('*')
     : await db('places').select('*');
@@ -292,6 +299,10 @@ async function buildCandidatePool(db, { today, placeIds = null }) {
   // CLASSIFIED referrals to mean anything (the same count gate the measured
   // floor uses), and never applies to our own office.
   const payerMix = await payerMixByPlaceId(db, places.map((p) => p.id), today);
+
+  // The place's ACTIVE focus entry, whoever owns it (cadence describes the
+  // place, not the viewer - §3.2). One batched query, like the lookups above.
+  const focusByPlace = await activeFocusByPlace(db, placeIds ? places.map((p) => p.id) : null);
   const privatePayProducer = (place) => {
     if (place.is_internal) return false;
     const mix = payerMixFor(payerMix, place.id);
@@ -322,6 +333,8 @@ async function buildCandidatePool(db, { today, placeIds = null }) {
     // accidentally excluded.
     capacityQualified: capacityByPlace.get(place.id)?.qualified ?? null,
     privatePayProducer: privatePayProducer(place),
+    focus: focusByPlace.get(place.id) ?? null,
+    forUserId,
   }));
 }
 

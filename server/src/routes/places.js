@@ -17,6 +17,7 @@ const { skipSweepMiddleware } = require('../services/visitLifecycle');
 const { createCommitment, rescheduleCommitment, waiveCommitment, deleteCommitment, attachCommitmentsMade } = require('../services/placeCommitments');
 const { onPlaceGeocoded } = require('../services/backfillQueue');
 const schedulingConfig = require('../config/scheduling');
+const { activeFocusByPlace, detachPlaceFromLists } = require('../services/focusLists');
 
 // The three real capacity buckets - same list capacity.js's own
 // bucketForMonthlyReferrals resolves into, used here only to validate
@@ -36,6 +37,17 @@ router.use(skipSweepMiddleware(knex));
 const CAPACITY_RANK = { high: 0, medium: 1, low: 2 };
 function capacityRank(level) {
   return CAPACITY_RANK[level] ?? 3;
+}
+
+// The `focus` field on a place row (focus-lists-spec.md §5): who has it on
+// their list and at what cadence (null = the Settings default), or null for
+// a shared-pool place. The detail route adds entry_id so PlaceDetail can act
+// on the entry.
+function focusSummary(f, { withEntryId = false } = {}) {
+  if (!f) return null;
+  const out = { user_id: f.userId, user_name: f.userName, cadence_days: f.cadenceDays };
+  if (withEntryId) out.entry_id = f.entryId;
+  return out;
 }
 
 // A-Z by place name, the explicit `name_asc` sort and the tiebreaker inside
@@ -319,14 +331,21 @@ router.post('/', async (req, res, next) => {
 // and its four call sites spread the row directly.)
 
 // GET /api/places - searchable / filterable list with last-visit + contact info.
-// Query params: search, category, capacity, allStar, unrated, region, sort (all-stars then
+// Query params: search, category, capacity, allStar, unrated, region,
+// focus (mine | any | none | <user id> - focus-lists-spec.md §5), sort (all-stars then
 // capacity level, A-Z within each [default] | name_asc |
 // last_visited_desc | last_visited_asc | my_last_visited_desc |
 // my_last_visited_asc | referrals_desc | referrals_asc | last_referral_desc |
 // last_referral_asc).
 router.get('/', async (req, res, next) => {
   try {
-    const { search, category, capacity, allStar, unrated, region, sort } = req.query;
+    const { search, category, capacity, allStar, unrated, region, sort, focus } = req.query;
+
+    // Validated up front so a typo is a 400, not a silently unfiltered list.
+    const focusUserId = focus && /^\d+$/.test(String(focus)) ? Number(focus) : null;
+    if (focus && !['mine', 'any', 'none'].includes(focus) && !focusUserId) {
+      return res.status(400).json({ error: 'focus must be mine, any, none, or a rep id' });
+    }
 
     // Subquery: last *completed* visit per place. A visit that's only planned
     // (on today's route but not yet done) must not count as a real visit.
@@ -380,6 +399,20 @@ router.get('/', async (req, res, next) => {
     // both into one dropdown for the user - see Places.jsx - but they stay
     // separate here.
     if (allStar === '1') query.where('p.is_all_star', true);
+    // On a focus list right now: an ACTIVE entry (removed_at null). `none` is
+    // the shared pool.
+    if (focus) {
+      const activeEntry = (qb) => {
+        qb.select(knex.raw('1'))
+          .from('focus_list_entries as fe')
+          .whereRaw('fe.place_id = p.id')
+          .whereNull('fe.removed_at');
+        if (focus === 'mine') qb.where('fe.user_id', req.user.id);
+        else if (focusUserId) qb.where('fe.user_id', focusUserId);
+      };
+      if (focus === 'none') query.whereNotExists(activeEntry);
+      else query.whereExists(activeEntry);
+    }
 
     // Just a deterministic base - sortPlaces() below decides the order the
     // directory actually renders in, and needs a stable starting point for
@@ -432,6 +465,9 @@ router.get('/', async (req, res, next) => {
     // just below it.
     const capacityByPlace = await computeCapacityForPlaces(knex, ids);
 
+    // Whose focus list each place is on, if anyone's (one batched query).
+    const focusByPlace = await activeFocusByPlace(knex, ids);
+
     let decorated = places.map((p) => {
       const rel = relationshipFor(relationshipByPlace, p.id);
       const cap = capacityByPlace.get(p.id);
@@ -453,6 +489,7 @@ router.get('/', async (req, res, next) => {
         // this bit for real on 2026-09-02's own smoke test, caught by a
         // browser pass before this shipped, not by the unit suite.
         capacity_qualified: cap ? cap.qualified : null,
+        focus: focusSummary(focusByPlace.get(p.id)),
       };
     });
     // 'not_qualified' is a value the capacity_level scale cannot express (it
@@ -767,8 +804,11 @@ router.get('/:id', async (req, res, next) => {
       .orderBy('pc.id', 'asc')
       .select('pc.*', 'pe.name as person_name', 'u.name as created_by_name');
 
+    const focusByPlace = await activeFocusByPlace(knex, [place.id]);
+
     res.json({
       ...place,
+      focus: focusSummary(focusByPlace.get(place.id), { withEntryId: true }),
       visits,
       upcoming_visits: upcomingVisits,
       people: peopleWithMetrics,
@@ -1120,11 +1160,20 @@ router.delete('/:id/snooze', async (req, res, next) => {
 // SET NULL), and every visit logged here survives the same way (its
 // place_name snapshot is what keeps that history readable afterward). This
 // is permanent for the place's own details, but not for anyone's history.
+//
+// Focus-list entries detach the same way (migration 20261210020000), but
+// first, in the same transaction: every entry's place_name snapshot is
+// refreshed to the current name and any active entry is closed, so the
+// place leaves its rep's list as closed history rather than as an "active"
+// entry pointing at nothing.
 router.delete('/:id', async (req, res, next) => {
   try {
     const id = Number(req.params.id);
     if (Number.isNaN(id)) return res.status(404).json({ error: 'Place not found' });
-    const deleted = await knex('places').where({ id }).del();
+    const deleted = await knex.transaction(async (trx) => {
+      await detachPlaceFromLists(trx, id, req.user.id);
+      return trx('places').where({ id }).del();
+    });
     if (!deleted) return res.status(404).json({ error: 'Place not found' });
     res.status(204).end();
   } catch (err) {

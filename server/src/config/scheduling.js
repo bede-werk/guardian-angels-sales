@@ -41,6 +41,18 @@ module.exports = {
   // OFTEN we go; it never changes the capacity count itself.
   PRIVATE_PAY_BUMP_SHARE: 0.5,
 
+  // FOCUS LISTS (focus-lists-spec.md §4). The cadence a place starts on when
+  // it is added to a rep's focus list, used while the entry's own
+  // cadence_days is null. Must be one of services/focusLists.js's
+  // FOCUS_CADENCE_CHOICES (7/14/21/30) - those are a code constant, not a
+  // tunable, so every label a rep sees is one they could have picked.
+  // 7 (Weekly) is Bede's call, 2026-12-10.
+  FOCUS_DEFAULT_CADENCE_DAYS: 7,
+
+  // The soft size of one rep's focus list. Above it the list warns; nothing
+  // is ever blocked (§0).
+  FOCUS_LIST_TARGET: 10,
+
   // Tunables for services/capacity.js (capacity-computation-spec.md). Single
   // scale across every category - see the spec's §4 for why per-category
   // thresholds were rejected.
