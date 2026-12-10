@@ -23,6 +23,7 @@ const { skipSweepMiddleware, snoozeSwallowsCommitment } = require('../services/v
 const { createManualVisit, editVisit, canDeleteManualVisit, canEditManualVisit } = require('../services/manualVisits');
 const { parseVisitListParams, listVisits, summarizeVisits, attachCapacityPlaceIds } = require('../services/visitQuery');
 const schedulingConfig = require('../config/scheduling');
+const { activeFocusByPlace, findFocusOwnerWarning } = require('../services/focusLists');
 
 const router = express.Router();
 router.use(skipSweepMiddleware(knex));
@@ -434,8 +435,15 @@ async function fetchVisit(id) {
   if (withCommitments.place_id) {
     const byPlace = await crossRepVisitsByPlace(knex, [withCommitments.place_id]);
     withCommitments.crossRepFloorWarning = findCrossRepFloorWarning(withCommitments, byPlace.get(withCommitments.place_id) || [], schedulingConfig);
+    // "On Lisa's focus list" (focus-lists-spec.md §5) - informational only,
+    // same spirit as the floor warning above. Every create/log/edit response
+    // comes back through here, which is what makes a manual plan or a Log a
+    // Visit at someone else's focus place carry it.
+    const focus = await activeFocusByPlace(knex, [withCommitments.place_id]);
+    withCommitments.focusOwnerWarning = findFocusOwnerWarning(withCommitments, focus.get(withCommitments.place_id));
   } else {
     withCommitments.crossRepFloorWarning = null;
+    withCommitments.focusOwnerWarning = null;
   }
   return withCommitments;
 }

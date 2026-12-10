@@ -4,9 +4,16 @@
 // PlaceDetail's Rotation row - reads these, so the three cannot drift.
 //
 // `explain` is the server's schedulingEngine.explain() shape:
-//   { band: 'promise'|'due'|'fill', cadenceDays, cadenceLabel, anchorKind:
-//     'visit'|'never', since, overdueRatio, dueIn, promiseDate, firstVisit,
-//     capacityLevel, relationshipLevel }
+//   { band: 'promise'|'focus'|'due'|'fill', cadenceDays, cadenceLabel,
+//     anchorKind: 'visit'|'never', since, overdueRatio, dueIn, promiseDate,
+//     firstVisit, capacityLevel, relationshipLevel,
+//     focus: { userId, userName, manualCadence, mine } | null, allStar,
+//     saidNoReferrals }
+//
+// 'focus' (focus-lists-spec.md §3.6) is a due place on the list of the rep
+// the stop was ranked for. It has no entry in BAND_LABELS yet, so DueChip
+// shows nothing for it: the chip's tint is picked in Phase 4 and shown to
+// Bede first. The why-line below already speaks it.
 //
 // Language rule, from the no-targets decision: "Due", never "Overdue by 40
 // days", for rotation stops. Promises are the one exception and keep their
@@ -26,7 +33,10 @@ function daysPhrase(n) {
 }
 
 // "Due · Weekly · last visit 12 days ago" / "Due · Weekly · never visited" /
-// "Nearby · Quarterly · due in 30 days" / "Promised · Sep 2". The promise
+// "Nearby · Quarterly · due in 30 days" / "Promised · Sep 2" /
+// "Focus · Weekly · last visit 9 days ago" / "Focus · Weekly · never visited"
+// / "Nearby · Focus · due in 4 days" (a not-yet-due place on my own list -
+// "Focus" stands where the cadence would). The promise
 // note, when there is one, rides on the commitment badge beside it rather
 // than here - that badge already exists on every surface this line appears.
 export function whyLine(explain) {
@@ -35,12 +45,13 @@ export function whyLine(explain) {
     return `Promised · ${explain.promiseDate ? formatDate(explain.promiseDate) : 'a date that has passed'}`;
   }
   const cadence = explain.cadenceLabel;
-  if (explain.band === 'due') {
+  if (explain.band === 'due' || explain.band === 'focus') {
     const since = explain.anchorKind === 'never' ? 'never visited' : `last visit ${daysPhrase(explain.since)} ago`;
-    return `Due · ${cadence} · ${since}`;
+    return `${explain.band === 'focus' ? 'Focus' : 'Due'} · ${cadence} · ${since}`;
   }
   const dueIn = Math.max(0, Math.ceil(explain.dueIn));
-  return `Nearby · ${cadence} · ${dueIn === 0 ? 'due today' : `due in ${daysPhrase(dueIn)}`}`;
+  const what = explain.focus?.mine ? 'Focus' : cadence;
+  return `Nearby · ${what} · ${dueIn === 0 ? 'due today' : `due in ${daysPhrase(dueIn)}`}`;
 }
 
 // What to do at this stop, from its state, in this precedence (spec §3.9).
@@ -59,7 +70,7 @@ export function whatLine(explain, { commitmentNote } = {}) {
 export function standingPhrase(explain, today) {
   if (!explain) return null;
   if (explain.band === 'promise') return `${explain.cadenceLabel} · promised ${explain.promiseDate ? formatDate(explain.promiseDate) : ''}`.trim();
-  if (explain.band === 'due') return `${explain.cadenceLabel} · Due`;
+  if (explain.band === 'due' || explain.band === 'focus') return `${explain.cadenceLabel} · Due`;
   const dueIn = Math.max(0, Math.ceil(explain.dueIn));
   if (dueIn === 0) return `${explain.cadenceLabel} · due today`;
   if (today) {

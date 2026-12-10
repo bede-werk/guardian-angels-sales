@@ -208,8 +208,9 @@ async function buildCandidatePool(db, { today, placeIds = null, forUserId = null
   // forUserId (focus-lists-spec.md §5): whose route this pool is ranked for.
   // Rides on every candidate next to `focus` so the engine can tell "my focus
   // place" from "someone else's" without another query. null = org-wide
-  // (dashboard pool counts, Places standing). Attached in Phase 2; the
-  // engine starts reading both in Phase 3.
+  // (dashboard pool counts, Places standing). The engine reads both:
+  // `focus` sets the cadence (schedulingEngine.effectiveCadenceDays), and
+  // the pair decides band 1 and focus_elsewhere (rankKey, eligibility).
   const places = placeIds
     ? await db('places').whereIn('id', placeIds).select('*')
     : await db('places').select('*');
@@ -658,7 +659,9 @@ async function generateAndPersistDraft({ userId, params, regenerate = false }) {
     zoneOverrides: params.zoneOverrides ?? {},
   };
 
-  const basePool = await buildCandidatePool(knex, { today });
+  // Ranked for the draft's owner (focus-lists-spec.md §5): their due focus
+  // places are band 1, and another rep's focus places are never proposed.
+  const basePool = await buildCandidatePool(knex, { today, forUserId: userId });
   const lockedByDate = await lockedElsewherePlaceIdsByDate(knex, { dates: fullParams.days.map((d) => d.date), userId });
 
   // A date can already carry a real committed visit the moment generation
@@ -717,11 +720,15 @@ async function generateAndPersistDraft({ userId, params, regenerate = false }) {
 // the eligibility filter: a stop already sitting in a draft can have become
 // ineligible since it was proposed (someone else's commit put it under the
 // floor), and the row still needs to say where the place stands.
-async function explainForPlaces(db, placeIds, date) {
+//
+// forUserId is the DRAFT OWNER (focus-lists-spec.md §5), so a stored stop on
+// the owner's focus list explains as band 'focus' - the same band the ranker
+// gave it when it was proposed.
+async function explainForPlaces(db, placeIds, date, { forUserId = null } = {}) {
   const out = new Map();
   const ids = [...new Set(placeIds)];
   if (!ids.length) return out;
-  const pool = await buildCandidatePool(db, { today: date, placeIds: ids });
+  const pool = await buildCandidatePool(db, { today: date, placeIds: ids, forUserId });
   for (const c of pool) {
     out.set(c.place.id, explainCandidate({ ...c, today: date, config: defaultSchedulingConfig }));
   }
@@ -1140,7 +1147,7 @@ async function loadDraftView(db, draftId) {
     const rows = byDate[date] || [];
     // Standing is as of THIS day, not today - a stop proposed for Thursday
     // is explained against Thursday, the same date the ranker ranked it for.
-    const explainByPlace = await explainForPlaces(db, rows.map((r) => r.id), date);
+    const explainByPlace = await explainForPlaces(db, rows.map((r) => r.id), date, { forUserId: draft.user_id });
     // One pass over the RAW rows (not `.map(toDraftStopShape).map(...)` as
     // this used to be) - stopFindings needs the place columns toDraftStopShape
     // drops.
@@ -1200,7 +1207,7 @@ async function loadDraftDayView(db, draftId, date) {
   // its one-day sibling.
   const commitmentRowsByPlace = await getOutstandingCommitmentsForPlaces(db, rows.map((r) => r.id));
   const stopCapacity = await computeCapacityForPlaces(db, rows.map((r) => r.id));
-  const explainByPlace = await explainForPlaces(db, rows.map((r) => r.id), date);
+  const explainByPlace = await explainForPlaces(db, rows.map((r) => r.id), date, { forUserId: draft.user_id });
   const today = orgToday();
   // Same single pass, same partition (and same reasoning) as loadDraftView
   // above - this is its one-day sibling, so the drop has to be reported here
@@ -1509,7 +1516,9 @@ async function reoptimizeDay({ draftId, userId, date }) {
 // (which schedule_draft_stops' unique(['draft_id', 'place_id']) would reject
 // at insert time anyway, but better to never rank it as a candidate here).
 async function rankedCandidatesForDay(db, { draftId, date, userId }) {
-  const basePool = await buildCandidatePool(db, { today: date });
+  // userId is the draft owner (assertOwnsDraft ran first in every caller), so
+  // the zone menu and "Somewhere else" fill rank with their focus band.
+  const basePool = await buildCandidatePool(db, { today: date, forUserId: userId });
   const ownElsewhere = await db('schedule_draft_stops')
     .where({ draft_id: draftId })
     .whereNot('date', date)
@@ -1641,7 +1650,7 @@ async function getSuggestions({ draftId, userId, date, limit = 5 }) {
   const locked = await lockedElsewherePlaceIds(knex, { date, userId });
   const excluded = new Set([...own, ...locked]);
 
-  const basePool = await buildCandidatePool(knex, { today: date });
+  const basePool = await buildCandidatePool(knex, { today: date, forUserId: userId });
   const candidates = basePool
     .filter((c) => !excluded.has(c.place.id))
     .map((c) => ({ ...c, lockedElsewhere: false })); // already excluded above

@@ -8,16 +8,24 @@
 // THE ROTATION (2026-09-04, rotation-spec.md). Every eligible place has a
 // cadence (days between visits, from capacity x relationship) and a next-due
 // date. A day is built from what is due, most important first, and topped up
-// with what is nearby. Three bands, lexicographic - a lower band always wins,
+// with what is nearby. Four bands, lexicographic - a lower band always wins,
 // and within a band each candidate is ordered by that band's own key:
 //
 //   0. PROMISE - a binding commitment whose promised_date has arrived. Most
 //      overdue promise first. Unchanged from the model this replaced.
-//   1. DUE     - overdue ratio u >= 1. Shortest cadence first (a Weekly place
+//   1. FOCUS   - due (u >= 1) AND on THIS rep's focus list (focus-lists-spec.md
+//      §3.1, 2026-12-10). Same within-band key as DUE. A rep's due focus
+//      places come before every due pool place, whatever the cadences; a
+//      focus place that is NOT yet due is fill like anything else, so spare
+//      time goes to the pool's due places first. Only populated when the pool
+//      was built for a rep (candidate.forUserId) - org-wide callers (the
+//      dashboard's pool counts) never see it, and a focus place ranks in DUE
+//      for them on its focus cadence.
+//   2. DUE     - overdue ratio u >= 1. Shortest cadence first (a Weekly place
 //      at 1.1x goes before an Every-3-weeks place at 2.8x - Bede's call,
 //      2026-09-04: cadence is the unit of importance), then most overdue,
 //      then place.id for determinism.
-//   2. FILL    - not yet due. Soonest-due first, so a day with slack after
+//   3. FILL    - not yet due. Soonest-due first, so a day with slack after
 //      its due stops picks up whatever is closest to coming due. A fill visit
 //      is a real visit and resets the place's clock, which is what makes it
 //      safe: a Weekly place picked up three days early comes due seven days
@@ -49,7 +57,8 @@ const { daysSince, isCommitmentDue, isFloorConflict } = require('./conflictDetec
 const { isDoNotVisitActive } = require('./doNotVisit');
 const { toDateOnly } = require('./dateOnly');
 
-const TIERS = { PROMISE: 0, DUE: 1, FILL: 2 };
+const TIERS = { PROMISE: 0, FOCUS: 1, DUE: 2, FILL: 3 };
+const BAND_NAMES = ['promise', 'focus', 'due', 'fill'];
 
 // Days between visits this capacity/relationship combination should target.
 // Deliberately inverted: high-capacity + weak-relationship gets the
@@ -110,7 +119,17 @@ function bumpCapacityLevel(level, { privatePay = false } = {}) {
 // or more completed visits in the trailing FATIGUE_WINDOW_DAYS. The single
 // source of truth for "how many days between visits here" - the label,
 // standing, ranking and zone weight all read it.
-function effectiveCadenceDays({ recentCompletedCount = 0, relationshipLevel, capacityLevel, privatePayProducer = false, config }) {
+//
+// FOCUS (focus-lists-spec.md §3.2): a place on anyone's active focus list
+// takes the cadence the rep chose, or FOCUS_DEFAULT_CADENCE_DAYS when they
+// have not picked one - and nothing else. No bump, no fatigue stretch: the
+// rep said Weekly, so it is Weekly. `focus` is the place's active entry
+// WHOEVER owns it (activeFocusByPlace's shape), not just this rep's, because
+// cadence describes the place, not the viewer. The default is read from
+// `config` at call time (THE ONE RULE), so a Settings change applies on the
+// next rank.
+function effectiveCadenceDays({ focus = null, recentCompletedCount = 0, relationshipLevel, capacityLevel, privatePayProducer = false, config }) {
+  if (focus) return focus.cadenceDays ?? config.FOCUS_DEFAULT_CADENCE_DAYS;
   const level = bumpCapacityLevel(capacityLevel, { privatePay: privatePayProducer });
   let cadence = targetCadenceDays(level, relationshipLevel, config);
   if (recentCompletedCount >= config.FATIGUE_THRESHOLD) cadence *= config.FATIGUE_MULTIPLIER;
@@ -136,8 +155,8 @@ function effectiveCadenceDays({ recentCompletedCount = 0, relationshipLevel, cap
 // A fixture with no created_at at all (only the engine's own unit tests do
 // this) anchors on today: since 0, not due, honest for a place that entered
 // the book this minute.
-function standing({ place, lastVisitDate, recentCompletedCount, relationshipLevel, capacityLevel, privatePayProducer, today, config }) {
-  const cadence = effectiveCadenceDays({ place, recentCompletedCount, relationshipLevel, capacityLevel, privatePayProducer, config });
+function standing({ place, focus = null, lastVisitDate, recentCompletedCount, relationshipLevel, capacityLevel, privatePayProducer, today, config }) {
+  const cadence = effectiveCadenceDays({ focus, recentCompletedCount, relationshipLevel, capacityLevel, privatePayProducer, config });
   const anchorKind = lastVisitDate ? 'visit' : 'never';
   const anchor = lastVisitDate || (place.created_at ? toDateOnly(place.created_at) : today);
   const since = Math.max(0, daysSince(anchor, today));
@@ -174,6 +193,24 @@ function urgency(args) {
 // locked-elsewhere, not-qualified, and the floor itself when there's no due
 // commitment) applies normally.
 //
+// FOCUS (focus-lists-spec.md §3.3, 2026-12-10). Two rules, both only about
+// PROPOSALS - eligibility() is reached only from candidate selection, so
+// neither touches manual planning, Log a Visit, a commit, or the Places
+// directory:
+//   - focus_elsewhere: the place is on a DIFFERENT rep's active list and the
+//     pool was built for a rep (forUserId set). Sits directly after
+//     locked_elsewhere and, like it, a due promise does NOT bypass it - the
+//     promise still shows, to the rep who owns the place. With no forUserId
+//     (the org-wide callers) it never applies.
+//   - not_qualified is skipped for a place with an active focus entry: a rep
+//     chose it, and that human choice outranks the "we don't refer" answer,
+//     the same reasoning that lets a due promise bypass it. The place is
+//     flagged instead (explain.saidNoReferrals, focusLists.listForUser).
+//     The hard floor still applies to a focus place.
+// Full precedence: internal -> do_not_visit -> already_planned_today ->
+// snoozed -> locked_elsewhere -> focus_elsewhere -> (no due promise, not a
+// focus place) not_qualified -> (no due promise) hard floor.
+//
 // plannedVisitDates: every OTHER planned visit this place already has on the
 // books, checked against the SAME hard floor a completed visit is - a
 // planned visit is a real commitment already made, and proposing this place
@@ -182,7 +219,7 @@ function urgency(args) {
 // drives standing()'s cadence math, and a planned-but-not-yet-happened visit
 // must not affect how overdue a place LOOKS - only whether it's eligible at
 // all.
-function eligibility({ place, today, lastVisitDate, nextVisitDate, plannedVisitDates = [], lockedElsewhere, capacityQualified = null, config }) {
+function eligibility({ place, today, lastVisitDate, nextVisitDate, plannedVisitDates = [], lockedElsewhere, capacityQualified = null, focus = null, forUserId = null, config }) {
   if (place.is_internal) {
     return { eligible: false, reason: 'internal' };
   }
@@ -212,6 +249,7 @@ function eligibility({ place, today, lastVisitDate, nextVisitDate, plannedVisitD
 
   if (place.snooze_until && place.snooze_until >= today) return { eligible: false, reason: 'snoozed' };
   if (lockedElsewhere) return { eligible: false, reason: 'locked_elsewhere' };
+  if (forUserId != null && focus && focus.userId !== forUserId) return { eligible: false, reason: 'focus_elsewhere' };
   if (!commitmentDue) {
     // NOT QUALIFIED (2026-09-02) - the place told us, or the rep rated, that
     // it does not refer to homecare at all. See capacity.js's QUALIFICATION
@@ -232,7 +270,10 @@ function eligibility({ place, today, lastVisitDate, nextVisitDate, plannedVisitD
     // precedence note in this function's header) - if a non-referring place
     // should be dropped even when a promise is outstanding, do_not_visit is
     // the tool that already does that.
-    if (capacityQualified === false) {
+    //
+    // A FOCUS PLACE SKIPS IT (focus-lists-spec.md §3.3) - see this
+    // function's header.
+    if (capacityQualified === false && !focus) {
       return { eligible: false, reason: 'not_qualified' };
     }
     if (isFloorConflict({ lastVisitDate, today, config })) {
@@ -250,6 +291,13 @@ function eligibility({ place, today, lastVisitDate, nextVisitDate, plannedVisitD
 // meant to sort ASCENDING (cadence, dueIn, place.id) are negated at
 // construction so the one higher-first comparator produces every band's
 // intended order without per-index direction flags.
+//
+// FOCUS vs DUE share one within-band key; the only difference is whose list
+// the place is on (isMyFocus). Nothing below may assume DUE is band 1.
+function isMyFocus(candidate) {
+  return candidate.forUserId != null && candidate.focus != null && candidate.focus.userId === candidate.forUserId;
+}
+
 function rankKey(candidate) {
   const { nextVisitDate, today, place } = candidate;
   if (nextVisitDate && nextVisitDate <= today) {
@@ -257,7 +305,7 @@ function rankKey(candidate) {
   }
   const s = standing(candidate);
   if (s.u >= 1) {
-    return [TIERS.DUE, -s.cadence, s.u, -place.id];
+    return [isMyFocus(candidate) ? TIERS.FOCUS : TIERS.DUE, -s.cadence, s.u, -place.id];
   }
   return [TIERS.FILL, -s.dueIn, -s.cadence, -place.id];
 }
@@ -270,11 +318,32 @@ function rankKey(candidate) {
 // date when band is 'promise' (its note and id ride on the existing
 // commitment badge, which the draft view already attaches); `firstVisit`
 // is whether the next visit here will be a pre-qualification visit.
+//
+// Focus lists (focus-lists-spec.md §3.6) add:
+//   focus           - the place's active entry, whoever owns it:
+//                     { userId, userName, manualCadence, mine }. `mine` (is it
+//                     on the list of the rep this was ranked for) is what lets
+//                     the why-line say "Nearby · Focus · due in 4 days" for a
+//                     not-yet-due place on my own list; it is false for every
+//                     org-wide caller.
+//   allStar         - places.is_all_star. Display only; nothing ranks on it.
+//   saidNoReferrals - the pre-qualification answer was "we don't refer"
+//                     (capacityQualified === false). On a proposed stop that
+//                     is only ever a focus place, because eligibility()
+//                     excludes every other one.
 function explain(candidate) {
   const key = rankKey(candidate);
   const s = standing(candidate);
+  const focus = candidate.focus
+    ? {
+      userId: candidate.focus.userId,
+      userName: candidate.focus.userName ?? null,
+      manualCadence: candidate.focus.cadenceDays != null,
+      mine: isMyFocus(candidate),
+    }
+    : null;
   return {
-    band: ['promise', 'due', 'fill'][key[0]],
+    band: BAND_NAMES[key[0]],
     cadenceDays: s.cadence,
     cadenceLabel: s.label,
     anchorKind: s.anchorKind,
@@ -286,6 +355,9 @@ function explain(candidate) {
     // The what-line (client rotation.js) picks its copy off these two.
     capacityLevel: candidate.capacityLevel ?? null,
     relationshipLevel: candidate.relationshipLevel ?? null,
+    focus,
+    allStar: !!candidate.place?.is_all_star,
+    saidNoReferrals: candidate.capacityQualified === false,
   };
 }
 
@@ -315,14 +387,15 @@ function compareRankKeys(a, b) {
 
 // candidates: [{ place, lastVisitDate, recentCompletedCount, nextVisitDate,
 // plannedVisitDates, lockedElsewhere, relationshipLevel, capacityLevel,
-// capacityConfidence, capacityQualified, privatePayProducer }]
+// capacityConfidence, capacityQualified, privatePayProducer, focus,
+// forUserId }]
 // Filters out ineligible candidates, then sorts the rest by rankKey. Each
 // survivor carries its `rankKey` and its `explain` so no downstream consumer
 // (the generator's zone pick, the draft views, the dashboard) recomputes
 // either.
 function rankCandidates(candidates, { today, config }) {
   return candidates
-    .filter((c) => eligibility({ place: c.place, today, lastVisitDate: c.lastVisitDate, nextVisitDate: c.nextVisitDate, plannedVisitDates: c.plannedVisitDates, lockedElsewhere: c.lockedElsewhere, capacityQualified: c.capacityQualified, config }).eligible)
+    .filter((c) => eligibility({ place: c.place, today, lastVisitDate: c.lastVisitDate, nextVisitDate: c.nextVisitDate, plannedVisitDates: c.plannedVisitDates, lockedElsewhere: c.lockedElsewhere, capacityQualified: c.capacityQualified, focus: c.focus ?? null, forUserId: c.forUserId ?? null, config }).eligible)
     .map((c) => {
       const withDate = { ...c, today, config };
       return { ...c, rankKey: rankKey(withDate), explain: explain(withDate) };
@@ -332,6 +405,8 @@ function rankCandidates(candidates, { today, config }) {
 
 module.exports = {
   TIERS,
+  BAND_NAMES,
+  isMyFocus,
   daysSince,
   targetCadenceDays,
   cadenceLabel,

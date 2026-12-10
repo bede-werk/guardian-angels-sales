@@ -87,6 +87,19 @@ async function activeFocusByPlace(db, placeIds = null) {
   return out;
 }
 
+// The informational "On Lisa's focus list" tag (focus-lists-spec.md §5,
+// Warnings): the visit's place is on an active focus list owned by someone
+// OTHER than the visit's rep. Same spirit as crossRepFloorWarning.js - warn,
+// never block. Focus only steers proposals (§2), so a manual plan or a
+// logged visit there always goes through; the tag is how the rep finds out
+// whose place it is. Pure: `focusEntry` is activeFocusByPlace's value for the
+// visit's place (or undefined). Returns { userId, userName } or null.
+function findFocusOwnerWarning(visit, focusEntry) {
+  if (!visit || !focusEntry || visit.status === 'skipped') return null;
+  if (visit.user_id != null && focusEntry.userId === visit.user_id) return null;
+  return { userId: focusEntry.userId, userName: focusEntry.userName || 'another rep' };
+}
+
 // The cadence a focus entry runs on. Read at call time (SETTINGS_PAGE.md's
 // one rule) so a Settings change to the default applies immediately.
 function entryCadenceDays(cadenceDays) {
@@ -97,13 +110,13 @@ function entryCadenceDays(cadenceDays) {
 // the list-level numbers the dashboard card shows (§7).
 //
 // load_per_week is Σ 7 / cadence over the entries' FOCUS cadence, which is by
-// definition the effective cadence of a focus place (§3.2), so it is right
-// today and stays right once the ranker reads focus in Phase 3.
+// definition the effective cadence of a focus place (§3.2).
 //
-// `standing` and `explain` come straight from the engine. Until Phase 3
-// teaches effectiveCadenceDays to read the candidate's `focus`, they reflect
-// the place's POOL cadence (capacity x relationship), not its focus cadence.
-// Nothing renders them yet; Phase 3 fixes them without touching this module.
+// `standing` and `explain` come straight from the engine, ranked for this rep
+// (forUserId), so they read the focus cadence and a due entry explains as
+// band 'focus'. A place that is due but excluded today (snoozed, under the
+// floor) still explains as where it stands - this list is not filtered by
+// eligibility, the same as the draft view's explainForPlaces.
 async function listForUser(db, userId, { today = orgToday() } = {}) {
   const id = toId(userId);
   if (!id) throw focusError(400, 'user_id must be a positive integer');
@@ -262,6 +275,7 @@ async function detachPlaceFromLists(trx, placeId, byUserId = null) {
 module.exports = {
   FOCUS_CADENCE_CHOICES,
   activeFocusByPlace,
+  findFocusOwnerWarning,
   listForUser,
   addToList,
   setCadence,

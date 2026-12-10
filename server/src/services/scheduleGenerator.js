@@ -78,7 +78,7 @@ function toPackableStop({ place, capacityLevel, capacityConfidence, explain = nu
 //
 // The tradeoff above is about *sequencing*, but the budget trim (in either
 // packTimeBlock or packOptimizedTimeBlock) can go further and drop a stop
-// from the day entirely - including, in principle, a TIERS.COMMITMENT stop
+// from the day entirely - including, in principle, a TIERS.PROMISE stop
 // (an explicit due-date promise, which schedulingEngine.js otherwise
 // guarantees jumps every other guard). That's a different and worse outcome
 // than reordering, so it's tracked and surfaced rather than left silent:
@@ -116,45 +116,69 @@ async function fillDayFromZone({ candidates, zone, homeBase, budgetMinutes, driv
   return { ...result, droppedCommitments };
 }
 
-// ZONE BY DUE WEIGHT (rotation-spec.md §3.4). Each region's score is the sum,
-// over the DUE candidates in it, of ZONE_WEIGHT_BASE / effective cadence -
-// at the default base of 90 a due Weekly place weighs 12.9, a due
-// Every-3-weeks place 4.3, a due Quarterly place 1. A region with three
-// moderately overdue Weekly places beats one with a single very overdue
-// one, which is the point: a day should reach the most due accounts, not
-// the single most due one.
+// ZONE BY DUE WEIGHT (rotation-spec.md §3.4, amended by focus-lists-spec.md
+// §3.4). Each region gets TWO scores, each the sum of ZONE_WEIGHT_BASE /
+// effective cadence over one band's candidates in it - at the default base
+// of 90 a due Weekly place weighs 12.9, a due Every-3-weeks place 4.3, a due
+// Quarterly place 1:
 //
-// A due PROMISE overrides the score outright: if any band-0 candidate
-// exists, the zone is the most-overdue promise's region, exactly the rule
-// the old top-candidate pick applied, so a kept promise never loses to
+//   focus score - over band 1 (this rep's DUE focus places)
+//   pool score  - over band 2 (due places not on this rep's list)
+//
+// Regions sort by focus score, then pool score, then rank order -
+// lexicographic, like the promise override, and deliberately NOT one summed
+// score. Summing broke the moment focus lists existed: a pool place on a
+// high/weak Weekly cadence weighs 12.9, more than a focus place on Every 2
+// weeks (6.4), so a day could be pulled toward the pool and leave the rep's
+// own list undone. With the pair, any region holding a due focus place beats
+// every region holding none; with no focus place due anywhere (or no rep -
+// the org-wide callers never populate band 1) every focus score is 0 and
+// this is exactly the old pool scoring. A region with three moderately
+// overdue Weekly places still beats one with a single very overdue one,
+// within each band, which is the point: a day should reach the most due
+// accounts, not the single most due one. Once the focus zone's day is packed
+// with its focus stops it fills with pool due and fill stops IN THE SAME
+// ZONE - that falls out of rank order in fillDayFromZone, no packer change.
+//
+// A due PROMISE overrides both outright: if any band-0 candidate exists, the
+// zone is the most-overdue promise's region, so a kept promise never loses to
 // weight of numbers. And when nothing at all is due (every candidate is
 // fill), the top-ranked candidate's region wins - the soonest-due place is
 // the best available reason to go anywhere.
 //
 // Returns every region the candidates span, best first, deduplicated -
 // index 0 is the default zone, and the whole list is the "Somewhere else"
-// menu (scheduleDraft.js's getDayZones). Places with no region (region isn't
-// NOT NULL) are skipped rather than surfacing as a blank zone. Ties break
-// toward whichever region appears first in rank order, so the ordering is
-// deterministic for a deterministic ranked input.
-function orderedZones(ranked, config = defaultSchedulingConfig) {
+// menu (scheduleDraft.js's getDayZones), sorted by the same pair. Places with
+// no region (region isn't NOT NULL) are skipped rather than surfacing as a
+// blank zone. Final ties break toward whichever region appears first in rank
+// order, so the ordering is deterministic for a deterministic ranked input.
+function zoneScores(ranked, config = defaultSchedulingConfig) {
   const base = config.ZONE_WEIGHT_BASE ?? defaultSchedulingConfig.ZONE_WEIGHT_BASE;
   const firstSeen = new Map(); // region -> index in rank order, for the tiebreak
-  const score = new Map();
+  const focus = new Map();
+  const pool = new Map();
   for (let i = 0; i < ranked.length; i++) {
     const c = ranked[i];
     const region = c.place.region;
     if (!region) continue;
     if (!firstSeen.has(region)) firstSeen.set(region, i);
-    if (c.rankKey?.[0] === TIERS.DUE) {
-      const cadence = c.explain?.cadenceDays ?? -(c.rankKey[1]); // rankKey carries -cadence at index 1 for band 1
-      score.set(region, (score.get(region) || 0) + base / cadence);
-    }
+    const band = c.rankKey?.[0];
+    if (band !== TIERS.FOCUS && band !== TIERS.DUE) continue;
+    const cadence = c.explain?.cadenceDays ?? -(c.rankKey[1]); // bands 1 and 2 both carry -cadence at index 1
+    const into = band === TIERS.FOCUS ? focus : pool;
+    into.set(region, (into.get(region) || 0) + base / cadence);
   }
+  return { firstSeen, focus, pool };
+}
+
+function orderedZones(ranked, config = defaultSchedulingConfig) {
+  const { firstSeen, focus, pool } = zoneScores(ranked, config);
   const promise = ranked.find((c) => c.rankKey?.[0] === TIERS.PROMISE && c.place.region);
   const zones = [...firstSeen.keys()].sort((a, b) => {
-    const diff = (score.get(b) || 0) - (score.get(a) || 0);
-    return diff !== 0 ? diff : firstSeen.get(a) - firstSeen.get(b);
+    const byFocus = (focus.get(b) || 0) - (focus.get(a) || 0);
+    if (byFocus !== 0) return byFocus;
+    const byPool = (pool.get(b) || 0) - (pool.get(a) || 0);
+    return byPool !== 0 ? byPool : firstSeen.get(a) - firstSeen.get(b);
   });
   if (promise) {
     // Move the promise's region to the front, keep the rest in score order.
@@ -356,6 +380,7 @@ module.exports = {
   toPackableStop,
   defaultVisitTypeForCapacity,
   fillDayFromZone,
+  zoneScores,
   orderedZones,
   zoneByDueWeight,
   outOfZoneCommitments,
