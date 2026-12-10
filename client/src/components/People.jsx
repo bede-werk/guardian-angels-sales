@@ -36,7 +36,7 @@ export default function People({ userId }) {
     api.filters().then(setFilters).catch(() => {});
     // Explicitly A-Z: this feeds the Place filter dropdown and the Add
     // Person picker, where alphabetical is the only order anyone can scan.
-    // The bare {} would inherit the directory's default (key accounts first,
+    // The bare {} would inherit the directory's default (all-stars first,
     // then capacity), which is right for the Places TAB and wrong here.
     api.places({ sort: 'name_asc' }).then(setPlaces).catch(() => {});
   }, []);

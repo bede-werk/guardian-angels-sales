@@ -79,40 +79,30 @@ function cadenceLabel(days) {
   return 'Quarterly';
 }
 
-// THE BUMPS. Two independent one-row lifts on the capacity level, applied
-// before the cadence lookup, stacking, capped at high. Neither touches the
-// capacity level that services/capacity.js computes or that any UI displays:
-// capacity keeps telling the truth about volume, and the lift lives here, in
-// the ranker, where the decision it changes actually gets made.
-//
-// keyAccount - places.is_key_account (rotation-spec.md §3.6; the column was
-// called is_all_star until migration 20260904020000). The handful of places
-// (KEY_ACCOUNT_TARGET, 6) Bede has decided to invest in regardless of what
-// the numbers say yet. One row, not a third
-// dimension of CADENCE_DAYS, on purpose: a third 3-level axis would make
-// that table 27 cells, which 268 places could never tune.
+// THE BUMP. A one-row lift on the capacity level, applied before the cadence
+// lookup, capped at high. It never touches the capacity level that
+// services/capacity.js computes or that any UI displays: capacity keeps
+// telling the truth about volume, and the lift lives here, in the ranker,
+// where the decision it changes actually gets made.
 //
 // privatePay - the place's trailing-year referrals are mostly private pay
 // (rotation-spec.md §3.7; computed by referralMetrics.js, thresholded by
 // PRIVATE_PAY_BUMP_SHARE in scheduleDraft.js's buildCandidatePool). Quality
 // changes how OFTEN we go; it never changes the capacity count.
 //
-// 'high' stays 'high' - there is no row above it - so either bump is INERT
-// for a place that already reads high, and that is correct rather than a
-// missed case: the place is already on the tightest cadence the table has.
+// There used to be a second bump, keyAccount (places.is_key_account). It was
+// removed 2026-12-10 (focus-lists-spec.md §3.5): the column is now
+// places.is_all_star, a display-only flag nothing in the ranker reads, and
+// "these are the places we are betting on" moves to per-rep focus lists. An
+// object still carrying `keyAccount` is ignored, not an error.
+//
+// 'high' stays 'high' - there is no row above it - so the bump is INERT for a
+// place that already reads high, and that is correct rather than a missed
+// case: the place is already on the tightest cadence the table has.
 const NEXT_LEVEL_UP = { low: 'medium', medium: 'high' };
-function bumpCapacityLevel(level, bumps = {}) {
-  // Pre-rotation callers passed a bare boolean for the key account flag; keep
-  // that working for anything not yet migrated.
-  const { keyAccount = false, privatePay = false } = typeof bumps === 'boolean' ? { keyAccount: bumps } : bumps;
-  let out = level;
-  if (keyAccount) out = NEXT_LEVEL_UP[out] ?? out;
-  if (privatePay) out = NEXT_LEVEL_UP[out] ?? out;
-  return out;
-}
-
-function isKeyAccount(place) {
-  return !!place.is_key_account;
+function bumpCapacityLevel(level, { privatePay = false } = {}) {
+  if (privatePay) return NEXT_LEVEL_UP[level] ?? level;
+  return level;
 }
 
 // A place's effective cadence today: the table lookup on its bumped capacity
@@ -120,8 +110,8 @@ function isKeyAccount(place) {
 // or more completed visits in the trailing FATIGUE_WINDOW_DAYS. The single
 // source of truth for "how many days between visits here" - the label,
 // standing, ranking and zone weight all read it.
-function effectiveCadenceDays({ place, recentCompletedCount = 0, relationshipLevel, capacityLevel, privatePayProducer = false, config }) {
-  const level = bumpCapacityLevel(capacityLevel, { keyAccount: isKeyAccount(place), privatePay: privatePayProducer });
+function effectiveCadenceDays({ recentCompletedCount = 0, relationshipLevel, capacityLevel, privatePayProducer = false, config }) {
+  const level = bumpCapacityLevel(capacityLevel, { privatePay: privatePayProducer });
   let cadence = targetCadenceDays(level, relationshipLevel, config);
   if (recentCompletedCount >= config.FATIGUE_THRESHOLD) cadence *= config.FATIGUE_MULTIPLIER;
   return cadence;
@@ -346,7 +336,6 @@ module.exports = {
   targetCadenceDays,
   cadenceLabel,
   bumpCapacityLevel,
-  isKeyAccount,
   effectiveCadenceDays,
   standing,
   urgency,

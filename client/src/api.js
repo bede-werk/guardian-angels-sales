@@ -86,9 +86,8 @@ export const api = {
     return request(`/places/check-duplicate${q ? `?${q}` : ''}`);
   },
   // Bulk capacity rating (the "Rate capacity" screen). entries:
-  // [{ place_id, seed?, is_key_account? }] - a null seed clears that place's
-  // rating; an omitted key leaves that field alone, so a place can be starred
-  // without re-stamping its rating date.
+  // [{ place_id, seed?, refers_to_homecare? }] - a null seed clears that
+  // place's rating; an omitted key leaves that field alone.
   rateCapacity: (entries) => request('/places/rate-capacity', { method: 'POST', body: entries }),
   createPlace: (body) => request('/places', { method: 'POST', body }),
   updatePlace: (id, body) => request(`/places/${id}`, { method: 'PATCH', body }),

@@ -465,3 +465,68 @@ describe('DELETE /api/places/:id - cascades to cached distances and any queued b
     assert.ok(control, 'a pair not involving the deleted place must survive untouched');
   });
 });
+
+// --- All-star (focus-lists-spec.md §3.5, Phase 1) -------------------------
+//
+// is_key_account became is_all_star: same boolean, display only, no target.
+// These pin the API side of the rename: the filter param, the default sort,
+// the meta endpoint, and the Rate Capacity endpoint no longer taking the flag.
+describe('All-star - the renamed flag on the places API', () => {
+  function getAs(userId, pathAndQuery) {
+    return originalFetch(`${baseUrl}/api/places${pathAndQuery}`, { headers: { 'x-test-user-id': String(userId) } });
+  }
+  function rateAs(userId, entries) {
+    return originalFetch(`${baseUrl}/api/places/rate-capacity`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-user-id': String(userId) },
+      body: JSON.stringify(entries),
+    });
+  }
+
+  test('create and PATCH set is_all_star', async () => {
+    const res = await postAs(1, { name: 'Prized On Create', category: 'Hospice', is_all_star: true });
+    assert.equal(res.status, 201);
+    const created = await res.json();
+    assert.equal(Boolean((await testKnex('places').where({ id: created.id }).first()).is_all_star), true);
+
+    const [id] = await testKnex('places').insert({ name: 'Prized By Patch', category: 'Hospice' }).returning('id');
+    const placeId = testKnex.extractId(id);
+    const patched = await patchAs(1, placeId, { is_all_star: true });
+    assert.equal(patched.status, 200);
+    assert.equal(Boolean((await testKnex('places').where({ id: placeId }).first()).is_all_star), true);
+  });
+
+  test('?allStar=1 returns only all-stars, and the default order puts them first', async () => {
+    const onlyStars = await (await getAs(1, '?allStar=1')).json();
+    assert.ok(onlyStars.length >= 2);
+    assert.ok(onlyStars.every((p) => p.is_all_star), 'every row is an all-star');
+
+    const all = await (await getAs(1, '')).json();
+    const firstPlain = all.findIndex((p) => !p.is_all_star);
+    assert.ok(firstPlain > 0, 'at least one all-star sorts ahead of the first plain place');
+    assert.ok(all.slice(firstPlain).every((p) => !p.is_all_star), 'no all-star sorts after a plain place');
+  });
+
+  test('meta/filters reports allStarCount and no longer sends a target', async () => {
+    const f = await (await getAs(1, '/meta/filters')).json();
+    const n = Number((await testKnex('places').where({ is_all_star: true }).count({ n: '*' }).first()).n);
+    assert.equal(f.allStarCount, n);
+    assert.equal('keyAccountTarget' in f, false);
+    assert.equal('keyAccountCount' in f, false);
+  });
+
+  test('rate-capacity no longer accepts the flag under either name', async () => {
+    const [id] = await testKnex('places').insert({ name: 'Not Starred Here', category: 'Hospice' }).returning('id');
+    const placeId = testKnex.extractId(id);
+    for (const key of ['is_all_star', 'is_key_account']) {
+      const res = await rateAs(1, [{ place_id: placeId, [key]: true }]);
+      assert.equal(res.status, 400, `${key} alone changes nothing`);
+    }
+    // Alongside a real rating, the flag is ignored and the rating still lands.
+    const res = await rateAs(1, [{ place_id: placeId, seed: 2, refers_to_homecare: null, is_all_star: true }]);
+    assert.equal(res.status, 200);
+    const row = await testKnex('places').where({ id: placeId }).first();
+    assert.equal(row.capacity_seed, 2);
+    assert.equal(Boolean(row.is_all_star), false);
+  });
+});

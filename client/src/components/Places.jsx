@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { api, formatDate, CAPACITY_LABELS } from '../api';
-import { CapacityChip, CategoryChip, KeyAccountChip } from './ui/Chip';
+import { CapacityChip, CategoryChip, AllStarChip } from './ui/Chip';
 import Button from './ui/Button';
 import EmptyState from './ui/EmptyState';
 import PlaceDetail from './PlaceDetail';
@@ -11,8 +11,8 @@ import RateCapacityModal from './RateCapacityModal';
 // Searchable / filterable place directory with last-visit + contact info.
 // Clicking any row opens that place's full detail (PlaceDetail.jsx).
 export default function Places({ userId }) {
-  const [filters, setFilters] = useState({ categories: [], allCategories: [], regions: [], capacityLevels: [], keyAccountCount: 0, keyAccountTarget: 0 }); // dropdown options, loaded once
-  const [q, setQ] = useState({ search: '', category: '', capacity: '', keyAccount: '', region: '', sort: '' }); // current filter values
+  const [filters, setFilters] = useState({ categories: [], allCategories: [], regions: [], capacityLevels: [], allStarCount: 0 }); // dropdown options, loaded once
+  const [q, setQ] = useState({ search: '', category: '', capacity: '', allStar: '', region: '', sort: '' }); // current filter values
   const [rows, setRows] = useState([]); // the filtered place list from the API
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -70,13 +70,13 @@ export default function Places({ userId }) {
   // Shorthand for wiring an <input>/<select> straight into the `q` filter state.
   const set = (k) => (e) => setQ((s) => ({ ...s, [k]: e.target.value }));
 
-  // Sentinel for the key account entry in the Capacity dropdown - picking it sets
-  // the separate `keyAccount` param and clears `capacity`, since the two filters
+  // Sentinel for the all-star entry in the Capacity dropdown - picking it sets
+  // the separate `allStar` param and clears `capacity`, since the two filters
   // answer different questions and stacking them would be confusing.
-  const KEY_ACCOUNT_OPTION = '__key_account__';
+  const ALL_STAR_OPTION = '__all_star__';
   const handleCapacityChange = (e) => {
     const v = e.target.value;
-    setQ((s) => (v === KEY_ACCOUNT_OPTION ? { ...s, capacity: '', keyAccount: '1' } : { ...s, capacity: v, keyAccount: '' }));
+    setQ((s) => (v === ALL_STAR_OPTION ? { ...s, capacity: '', allStar: '1' } : { ...s, capacity: v, allStar: '' }));
   };
 
   // The category dropdown's last option is a sentinel that opens the manage-
@@ -119,17 +119,17 @@ export default function Places({ userId }) {
             <div>
               <label className="field">Capacity</label>
               {/* One dropdown for the user, two params for the server:
-                  key account is orthogonal to the level (a low-capacity key account
-                  is the entire point of the flag), so it can't just be a
-                  fourth capacity value - but it belongs in the same "how much
-                  does this place matter" control rather than a sixth filter. */}
-              <select value={q.keyAccount === '1' ? KEY_ACCOUNT_OPTION : q.capacity} onChange={handleCapacityChange}>
+                  all-star is orthogonal to the level (a prized place need not
+                  be a high-volume one), so it can't just be a fourth capacity
+                  value - but it belongs in the same "how much does this place
+                  matter" control rather than a sixth filter. */}
+              <select value={q.allStar === '1' ? ALL_STAR_OPTION : q.capacity} onChange={handleCapacityChange}>
                 <option value="">All</option>
                 {filters.capacityLevels.map((l) => <option key={l} value={l}>{CAPACITY_LABELS[l]}</option>)}
                 <option disabled>──────────</option>
-                <option value={KEY_ACCOUNT_OPTION}>★ Key accounts{filters.keyAccountCount ? ` (${filters.keyAccountCount})` : ''}</option>
+                <option value={ALL_STAR_OPTION}>⭐ All-stars{filters.allStarCount ? ` (${filters.allStarCount})` : ''}</option>
                 {/* Not a fourth level - it is the absence of one. Sits below
-                    the separator with key accounts because both answer "how much
+                    the separator with all-stars because both answer "how much
                     does this place matter" without being a rung on the scale.
                     This is the only way to audit what has been disqualified. */}
                 <option value="not_qualified">Not qualified</option>
@@ -146,10 +146,10 @@ export default function Places({ userId }) {
               <label className="field">Sort by</label>
               <select value={q.sort} onChange={set('sort')}>
                 {/* The empty value is the server's default order
-                    (key accounts first, then capacity high -> low, A-Z within
+                    (all-stars first, then capacity high -> low, A-Z within
                     each) - named here rather than left blank so the list's
                     resting order isn't a mystery. */}
-                <option value="">Default (★, then capacity)</option>
+                <option value="">Default (⭐, then capacity)</option>
                 <option value="name_asc">Name (A-Z)</option>
                 <option value="last_visited_desc">Last visited (newest first)</option>
                 <option value="last_visited_asc">Last visited (oldest/never first)</option>
@@ -189,7 +189,7 @@ export default function Places({ userId }) {
             <thead>
               <tr>
                 <th>Organization</th>
-                <th aria-label="Key account" />
+                <th aria-label="All-star" />
                 <th>Category</th>
                 <th>Capacity</th>
                 <th>Region</th>
@@ -201,7 +201,7 @@ export default function Places({ userId }) {
               {rows.map((p) => (
                 <tr key={p.id} onClick={() => setSelected(p.id)}>
                   <td><strong>{p.name}</strong></td>
-                  <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}><KeyAccountChip isKeyAccount={p.is_key_account} /></td>
+                  <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}><AllStarChip isAllStar={p.is_all_star} /></td>
                   <td><CategoryChip category={p.category} /></td>
                   {/* capacity_qualified is the COMPUTED answer (declared +
                       seed + measured), not the raw refers_to_homecare seed

@@ -37,8 +37,8 @@ module.exports = {
   // ROTATION (rotation-spec.md §3.7). A place whose trailing-year referrals
   // are at least this share private pay (with at least
   // MEASURED_MIN_REFERRAL_COUNT classified) moves up one capacity row in the
-  // ranker, the same mechanism as a Key account. Quality changes how OFTEN
-  // we go; it never changes the capacity count itself.
+  // ranker (schedulingEngine.js's bumpCapacityLevel). Quality changes how
+  // OFTEN we go; it never changes the capacity count itself.
   PRIVATE_PAY_BUMP_SHARE: 0.5,
 
   // Tunables for services/capacity.js (capacity-computation-spec.md). Single
@@ -106,26 +106,6 @@ module.exports = {
     average: 2,
     occasional: 0,
   },
-
-  // How many KEY ACCOUNTS the book is meant to hold (schedulingEngine.js's
-  // bumpCapacityLevel). A key account is one of the handful of places we have
-  // decided to invest in regardless of what the numbers say yet. It exists
-  // because capacity is a pure count and cannot see the low-volume,
-  // high-value source - but it is not restricted to those: an
-  // already-high-capacity key account is a normal, expected case where the
-  // bump simply has nothing left to give.
-  //
-  // 6, down from 25 when this was called all-star (renamed 2026-09-04,
-  // migration 20260904020000). Bede's number: 'I think there are only going
-  // to be six key accounts or so.' The old name had drifted toward 'a place
-  // that is doing well', which 22 places can be; six is a decision.
-  //
-  // This is a SOFT target, deliberately. Nothing refuses to set the 7th; the
-  // UI shows the live count against this number and warns past it. The number
-  // is the point, not the enforcement: a flag with no sense of scarcity
-  // drifts until it means nothing, which is exactly how the ⭐ Priority flag
-  // two renames ago died.
-  KEY_ACCOUNT_TARGET: 6,
 
   // Our own referral throughput only counts as a measured floor once there's
   // enough of it to not be noise - small counts over a short window are

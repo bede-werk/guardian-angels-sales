@@ -13,7 +13,7 @@ Every one of these was put to Bede on 2026-09-03/04 and answered. They are const
 | Decision | Answer |
 |---|---|
 | Model | A rotation of due dates. Commit to it, not a cap-and-see trial. |
-| Pool | One shared pool. No per-rep territory or ownership, ever. Any rep goes anywhere that is due. |
+| Pool | One shared pool. No per-rep territory or ownership, ever. Any rep goes anywhere that is due. **Superseded 2026-12-10 (draft, not built): per-rep focus lists over a shared pool - see focus-lists-spec.md.** |
 | Tier source | Estimated from capacity × relationship until verified, exactly as now. No upfront work for the reps. |
 | Tier names | Not A/B/C. The name is the cadence, spelled out from the number (§3.1). |
 | Order among due places | Most important cadence first, then most overdue within it. **Not** pure overdue ratio. |
@@ -352,7 +352,7 @@ Numbered so the build can tick them off. All pure unless marked DB.
 
 ## 11. Explicitly out of scope
 
-- Per-rep territories or account ownership. Rejected.
+- Per-rep territories or account ownership. Rejected. (Reopened 2026-12-10 as focus lists, not full territories - see focus-lists-spec.md.)
 - Visit or referral targets, quotas, streaks, "on track" language. Rejected.
 - Any rescue, aging, or promotion for long-cadence places. Rejected; fill is the mechanism.
 - Weighting the capacity *count* by payer class. Capacity's definition is locked; quality changes cadence via the bump, not the number.

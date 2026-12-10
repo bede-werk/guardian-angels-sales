@@ -9,6 +9,7 @@ const {
   rankCandidates,
   compareRankKeys,
   bumpCapacityLevel,
+  effectiveCadenceDays,
   cadenceLabel,
   standing,
   explain,
@@ -66,76 +67,90 @@ const eligibilityF = ({ place: p, ...rest }) => eligibility({ place: p, ...fixtu
 const rankCandidatesF = (candidates, opts) =>
   rankCandidates(candidates.map((c) => ({ ...fixtureArgs(c.place), ...c })), opts);
 
-describe('the bumps - bumpCapacityLevel', () => {
-  test('Key account bumps one row, and only when the flag is set', () => {
-    assert.equal(bumpCapacityLevel('low', { keyAccount: true }), 'medium');
-    assert.equal(bumpCapacityLevel('medium', { keyAccount: true }), 'high');
-    assert.equal(bumpCapacityLevel('low', { keyAccount: false }), 'low');
-    assert.equal(bumpCapacityLevel('medium', {}), 'medium');
-  });
-
-  test('the pre-rotation boolean form still means the Key-account bump', () => {
-    assert.equal(bumpCapacityLevel('low', true), 'medium');
-    assert.equal(bumpCapacityLevel('low', false), 'low');
-  });
-
-  test('private-pay producer bumps one row the same way', () => {
+// focus-lists-spec.md test 1, the bump part (Phase 1). The focus-cadence
+// parts of test 1 land with the ranker in Phase 3.
+describe('the bump - bumpCapacityLevel', () => {
+  test('private-pay producer bumps one row', () => {
     assert.equal(bumpCapacityLevel('low', { privatePay: true }), 'medium');
     assert.equal(bumpCapacityLevel('medium', { privatePay: true }), 'high');
+    assert.equal(bumpCapacityLevel('low', { privatePay: false }), 'low');
+    assert.equal(bumpCapacityLevel('medium', {}), 'medium');
+    assert.equal(bumpCapacityLevel('medium'), 'medium');
   });
 
-  test('the two bumps stack, capped at high', () => {
-    assert.equal(bumpCapacityLevel('low', { keyAccount: true, privatePay: true }), 'high');
-    assert.equal(bumpCapacityLevel('medium', { keyAccount: true, privatePay: true }), 'high');
+  // The Key-account bump is gone (focus-lists-spec.md §3.5). A caller still
+  // passing the old input gets no lift rather than an error, and the old
+  // bare-boolean form no longer means anything either.
+  test('the removed key-account input is ignored', () => {
+    assert.equal(bumpCapacityLevel('low', { keyAccount: true }), 'low');
+    assert.equal(bumpCapacityLevel('medium', { keyAccount: true }), 'medium');
+    assert.equal(bumpCapacityLevel('low', { keyAccount: true, privatePay: true }), 'medium', 'only the private-pay row, not two');
+    assert.equal(bumpCapacityLevel('low', true), 'low');
   });
 
   // Not a missed case: there's no row above high, and a place already on the
   // tightest cadence never needed lifting.
   test('high is a ceiling, not a wrap-around', () => {
-    assert.equal(bumpCapacityLevel('high', { keyAccount: true }), 'high');
-    assert.equal(bumpCapacityLevel('high', { keyAccount: true, privatePay: true }), 'high');
+    assert.equal(bumpCapacityLevel('high', { privatePay: true }), 'high');
   });
 
   test('an unrecognized level passes through untouched rather than throwing', () => {
-    assert.equal(bumpCapacityLevel(null, { keyAccount: true }), null);
+    assert.equal(bumpCapacityLevel(null, { privatePay: true }), null);
     assert.equal(bumpCapacityLevel(undefined, { privatePay: true }), undefined);
   });
+});
 
-  // The case the axis exists for: a place that sends little but sends gold.
-  // Low + weak is a 90-day cadence; Key account moves it onto the medium row (21).
-  test('a Key-account low-capacity place gets a shorter cadence, so more urgency for the same wait', () => {
-    const args = { lastVisitDate: daysAgo(45), recentCompletedCount: 0, capacityLevel: 'low', relationshipLevel: 'weak', today: TODAY, config };
-    const ordinary = urgencyF({ place: place({ is_key_account: false }), ...args });
-    const key = urgencyF({ place: place({ is_key_account: true }), ...args });
-    assert.equal(ordinary, 45 / 90);
-    assert.equal(key, 45 / 21);
-    assert.ok(key > ordinary, 'the Key account must come up sooner for the identical wait');
+describe('effectiveCadenceDays - no key-account bump (focus-lists-spec.md test 1, bump part)', () => {
+  const base = { recentCompletedCount: 0, relationshipLevel: 'weak', config };
+
+  // Low + weak is 90 days. Under the old flag this read 21 (medium row).
+  test('an all-star place gets no cadence lift: all-star is display only', () => {
+    const plain = effectiveCadenceDays({ ...base, place: place(), capacityLevel: 'low' });
+    const allStar = effectiveCadenceDays({ ...base, place: place({ is_all_star: true }), capacityLevel: 'low' });
+    assert.equal(plain, 90);
+    assert.equal(allStar, 90);
   });
 
-  test('a private-pay producer gets the same lift, from the candidate field rather than the place', () => {
+  // Defence in depth: a row still carrying the pre-rename column (e.g. a
+  // stale fixture or a half-migrated DB) must not resurrect the bump.
+  test('a place still carrying the old is_key_account field gets no lift either', () => {
+    assert.equal(effectiveCadenceDays({ ...base, place: place({ is_key_account: true }), capacityLevel: 'low' }), 90);
+    assert.equal(effectiveCadenceDays({ ...base, place: place({ is_key_account: true }), capacityLevel: 'medium' }), 21);
+  });
+
+  // The measured case from §3.5: Cheney Ridge and Gateway Vista are medium
+  // capacity and move from Weekly (bumped to high) to Every 3 weeks.
+  test('a medium/weak former Key account reads Every 3 weeks, not Weekly', () => {
+    const cadence = effectiveCadenceDays({ ...base, place: place({ is_all_star: false }), capacityLevel: 'medium' });
+    assert.equal(cadence, 21);
+    assert.equal(cadenceLabel(cadence), 'Every 3 weeks');
+  });
+
+  test('private-pay bump unchanged: low -> medium row, and it stacks with nothing else', () => {
+    assert.equal(effectiveCadenceDays({ ...base, place: place(), capacityLevel: 'low', privatePayProducer: true }), 21);
+    assert.equal(effectiveCadenceDays({ ...base, place: place({ is_all_star: true }), capacityLevel: 'low', privatePayProducer: true }), 21);
+    assert.equal(effectiveCadenceDays({ ...base, place: place(), capacityLevel: 'medium', privatePayProducer: true }), 7);
+  });
+
+  test('fatigue still stretches a non-focus cadence', () => {
+    assert.equal(
+      effectiveCadenceDays({ ...base, place: place(), capacityLevel: 'medium', recentCompletedCount: config.FATIGUE_THRESHOLD }),
+      21 * config.FATIGUE_MULTIPLIER
+    );
+  });
+
+  test('urgency agrees: an all-star waits exactly as long as any other place', () => {
     const args = { lastVisitDate: daysAgo(45), recentCompletedCount: 0, capacityLevel: 'low', relationshipLevel: 'weak', today: TODAY, config };
+    assert.equal(urgencyF({ place: place({ is_all_star: true }), ...args }), 45 / 90);
     assert.equal(urgencyF({ place: place(), privatePayProducer: true, ...args }), 45 / 21);
-    assert.equal(urgencyF({ place: place({ is_key_account: true }), privatePayProducer: true, ...args }), 45 / 7, 'both bumps: low -> high');
   });
 
-  test('a Key-account HIGH-capacity place is unaffected - already on the tightest row', () => {
-    const args = { lastVisitDate: daysAgo(10), recentCompletedCount: 0, capacityLevel: 'high', relationshipLevel: 'weak', today: TODAY, config };
-    assert.equal(urgencyF({ place: place({ is_key_account: true }), ...args }), urgencyF({ place: place({ is_key_account: false }), ...args }));
-  });
-
-  test('an internal place is never bumped because it is never ranked at all', () => {
+  test('an internal place is never ranked, all-star or not', () => {
     const ranked = rankCandidatesF(
-      [{ place: place({ is_internal: true, is_key_account: true, capacity_level: 'high' }), lastVisitDate: daysAgo(100), recentCompletedCount: 0, nextVisitDate: TODAY }],
+      [{ place: place({ is_internal: true, is_all_star: true, capacity_level: 'high' }), lastVisitDate: daysAgo(100), recentCompletedCount: 0, nextVisitDate: TODAY }],
       { today: TODAY, config }
     );
     assert.equal(ranked.length, 0);
-  });
-
-  // Guards the separation of concerns: the bump lives in the ranker, so
-  // capacity keeps reporting honest volume to every UI that reads it.
-  test('the bump never leaks into the reported capacity level', () => {
-    const p = place({ capacity_level: 'low', is_key_account: true });
-    assert.equal(p.capacity_level, 'low');
   });
 });
 
@@ -540,8 +555,8 @@ describe('bands - DUE beats FILL, and within DUE the shortest cadence wins', () 
     assert.equal(-key[1], 30, 'due in 30 days');
   });
 
-  test('a Key account that is not yet due is fill like anything else - it is a bump, not a band', () => {
-    const key = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak', is_key_account: true });
+  test('an all-star that is not yet due is fill like anything else - it is a label, not a band', () => {
+    const key = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak', is_all_star: true });
     assert.equal(rankKeyF({ place: key, lastVisitDate: daysAgo(3), recentCompletedCount: 0, nextVisitDate: null, today: TODAY, config })[0], TIERS.FILL);
   });
 });

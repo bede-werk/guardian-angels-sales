@@ -52,7 +52,7 @@ export default function PlaceModal({ place, categories = [], onClose, onSaved, o
     // answer - the place falls back to the category guess - and is the
     // default for a new place rather than assuming the lowest rating.
     capacity_rating: capacityRatingKey(place?.capacity_seed, seedChoices, place?.refers_to_homecare) || '',
-    is_key_account: !!place?.is_key_account,
+    is_all_star: !!place?.is_all_star,
     is_internal: !!place?.is_internal,
     address: place?.address || '',
     city: place?.city || '',
@@ -217,19 +217,18 @@ export default function PlaceModal({ place, categories = [], onClose, onSaved, o
               : 'Your best guess at how much business this place could send, to anyone.'}
           </p>
 
-          {/* No count shown here on purpose - this form edits ONE place and
-              has no view of the book. The scarcity counter lives on the Rate
-              capacity screen, which is where key accounts are actually managed
-              against each other. */}
-          <label className="tiny" htmlFor={`${uid}-key account`} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          {/* focus-lists-spec.md §3.5/§7. Display only - it does not change
+              how often the place is visited - so there is no count or target
+              to show beside it. */}
+          <label className="tiny" htmlFor={`${uid}-all-star`} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <input
-              id={`${uid}-key account`}
+              id={`${uid}-all-star`}
               type="checkbox"
               style={{ width: 'auto' }}
-              checked={form.is_key_account}
-              onChange={() => setForm((f) => ({ ...f, is_key_account: !f.is_key_account }))}
+              checked={form.is_all_star}
+              onChange={() => setForm((f) => ({ ...f, is_all_star: !f.is_all_star }))}
             />
-            ★ Key account (one of the few we are betting on)
+            ⭐ All-star · One of our prized places.
           </label>
 
           {/* rotation-spec.md §3.8. Not a judgment about the place, so it

@@ -495,7 +495,7 @@ const SECTIONS = [
       {
         id: 'ref-payer-mix',
         title: 'Payer Mix',
-        blurb: 'Referrals carry a payer source: private pay, VA, or Medicaid waiver. A place whose referrals over the last year are mostly private pay is visited on a shorter cadence - one capacity row up, the same lift a Key account gets. Capacity itself stays a plain count; quality changes how often you go, not what the place is said to send.',
+        blurb: 'Referrals carry a payer source: private pay, VA, or Medicaid waiver. A place whose referrals over the last year are mostly private pay is visited on a shorter cadence - one capacity row up. Capacity itself stays a plain count; quality changes how often you go, not what the place is said to send.',
         fields: [
           { key: 'scheduling.PRIVATE_PAY_BUMP_SHARE', label: 'Private-pay share for the cadence lift', unit: 'share', type: 'number', min: 0, max: 1, step: 0.05,
             help: 'The share of a place\'s classified referrals over the trailing year that must be private pay for it to move up a capacity row in the planner. At 0.5, a place sending 3 private-pay and 2 waiver referrals qualifies; 2 and 3 does not. Needs at least the "Minimum referrals" count from the Capacity section before it applies at all.',

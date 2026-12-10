@@ -44,14 +44,15 @@ function compareByPlaceName(a, b) {
   return String(a.name || '').toLowerCase().localeCompare(String(b.name || '').toLowerCase());
 }
 
-// The default directory order: key accounts first as one group above the whole
+// The default directory order: all-stars first as one group above the whole
 // list, then capacity level high -> low, alphabetical within each group.
-// Key accounts sit above every tier rather than at the top of their own tier
-// because the flag is orthogonal to the level (a low-capacity key account is
-// the whole point of it, see the EDITABLE comment below) - burying one in
-// the Low group is exactly what pinning them is meant to prevent.
+// All-stars sit above every tier rather than at the top of their own tier
+// because the flag is orthogonal to the level (a prized place need not be a
+// high-volume one) - burying one in the Low group would hide the places the
+// team has marked as the ones it values most. Same behaviour the flag had as
+// is_key_account; only the name and meaning changed (focus-lists-spec.md §3.5).
 function compareByDefault(a, b) {
-  if (!!a.is_key_account !== !!b.is_key_account) return a.is_key_account ? -1 : 1;
+  if (!!a.is_all_star !== !!b.is_all_star) return a.is_all_star ? -1 : 1;
   const byCapacity = capacityRank(a.capacity_level) - capacityRank(b.capacity_level);
   if (byCapacity !== 0) return byCapacity;
   return compareByPlaceName(a, b);
@@ -178,11 +179,10 @@ function doNotVisitUntilError(v) {
 // tie-break. Both columns were dropped outright in 20260825000000. See
 // services/priority.js's header for the full reasoning.
 //
-// is_key_account (2026-08-24) is a plain boolean passthrough - the soft target in
-// config/scheduling.js's KEY_ACCOUNT_TARGET is surfaced to the client as a live
-// count (see /meta/filters below) and warned about there, deliberately NOT
-// enforced here. Bede's call: past the target it warns and lets it through.
-const EDITABLE = ['name', 'category', 'capacity_seed', 'is_key_account', 'is_internal', 'refers_to_homecare', 'address', 'city', 'state', 'zip', 'phone', 'notes', 'do_not_visit', 'do_not_visit_until'];
+// is_all_star is a plain boolean passthrough: a display-only "one of our
+// prized places" flag any rep sets by hand, with no target and no effect on
+// the ranker (focus-lists-spec.md §3.5; was is_key_account until 2026-12-10).
+const EDITABLE = ['name', 'category', 'capacity_seed', 'is_all_star', 'is_internal', 'refers_to_homecare', 'address', 'city', 'state', 'zip', 'phone', 'notes', 'do_not_visit', 'do_not_visit_until'];
 
 // relationship_level_override is the manual "I know this one, trust me over
 // the math" escape hatch on the otherwise-computed relationship level (see
@@ -257,7 +257,7 @@ function monthlyReferralsError(v) {
 // or manually from the UI).
 router.post('/', async (req, res, next) => {
   try {
-    const { name, category, capacity_seed, is_key_account, address, city, state, zip, phone, confirm_address } = req.body;
+    const { name, category, capacity_seed, is_all_star, address, city, state, zip, phone, confirm_address } = req.body;
     if (!name || !String(name).trim()) return res.status(400).json({ error: 'name is required' });
     const phoneError = validatePhone(phone);
     if (phoneError) return res.status(400).json({ error: phoneError });
@@ -277,7 +277,7 @@ router.post('/', async (req, res, next) => {
       category: category || null,
       capacity_seed: rated ? Number(capacity_seed) : null,
       capacity_seeded_at: rated ? orgToday() : null,
-      is_key_account: !!is_key_account,
+      is_all_star: !!is_all_star,
       address: address || null,
       city: city || null,
       state: state || 'NE',
@@ -319,14 +319,14 @@ router.post('/', async (req, res, next) => {
 // and its four call sites spread the row directly.)
 
 // GET /api/places - searchable / filterable list with last-visit + contact info.
-// Query params: search, category, tier, region, sort (key accounts then
+// Query params: search, category, capacity, allStar, unrated, region, sort (all-stars then
 // capacity level, A-Z within each [default] | name_asc |
 // last_visited_desc | last_visited_asc | my_last_visited_desc |
 // my_last_visited_asc | referrals_desc | referrals_asc | last_referral_desc |
 // last_referral_asc).
 router.get('/', async (req, res, next) => {
   try {
-    const { search, category, capacity, keyAccount, unrated, region, sort } = req.query;
+    const { search, category, capacity, allStar, unrated, region, sort } = req.query;
 
     // Subquery: last *completed* visit per place. A visit that's only planned
     // (on today's route but not yet done) must not count as a real visit.
@@ -375,11 +375,11 @@ router.get('/', async (req, res, next) => {
     // marker - see the PATCH handler, which stamps it even when a rep
     // re-confirms the same value.
     if (unrated === '1') query.whereNull('p.capacity_seeded_at');
-    // Its own param rather than a fourth value on `capacity`: a key account is
-    // orthogonal to the level, not another level (a low-capacity key account is
-    // the whole point of the flag). The Places filter bar folds both into one
-    // dropdown for the user - see Places.jsx - but they stay separate here.
-    if (keyAccount === '1') query.where('p.is_key_account', true);
+    // Its own param rather than a fourth value on `capacity`: all-star is
+    // orthogonal to the level, not another level. The Places filter bar folds
+    // both into one dropdown for the user - see Places.jsx - but they stay
+    // separate here.
+    if (allStar === '1') query.where('p.is_all_star', true);
 
     // Just a deterministic base - sortPlaces() below decides the order the
     // directory actually renders in, and needs a stable starting point for
@@ -458,7 +458,7 @@ router.get('/', async (req, res, next) => {
     // 'not_qualified' is a value the capacity_level scale cannot express (it
     // is the absence of a level, not one of them), so it is matched here
     // rather than added to filters.capacityLevels - see Places.jsx, which
-    // renders it below a separator for the same reason the key account option
+    // renders it below a separator for the same reason the all-star option
     // sits there. Without it there is no way to audit what has been
     // disqualified, and 77 churches could quietly leave the book unreviewed.
     if (capacity === 'not_qualified') decorated = decorated.filter((p) => p.capacity_qualified === false);
@@ -520,8 +520,13 @@ router.get('/check-duplicate', async (req, res, next) => {
 //
 // A null/'' seed CLEARS a place's rating (back to the category guess) rather
 // than being rejected, same as the single-place PATCH. Each entry may carry
-// `seed`, `is_key_account`, or both; an absent key leaves that field untouched,
-// so starring a place doesn't silently re-stamp its rating date.
+// `seed`, `refers_to_homecare`, or both; an absent key leaves that field
+// untouched.
+//
+// The all-star flag is NOT accepted here any more (focus-lists-spec.md §3.5):
+// it stopped being a capacity input when it lost its cadence effect, and this
+// screen is about capacity. It is set from the place form instead. An entry
+// carrying only the old key now changes nothing and gets the 400 below.
 //
 // Re-runnable by design. Re-rating a place overwrites its value and re-stamps
 // capacity_seeded_at, and re-confirming the SAME value still re-stamps it:
@@ -538,10 +543,8 @@ router.post('/rate-capacity', async (req, res, next) => {
       const placeId = Number(entry?.place_id);
       if (!Number.isInteger(placeId)) return res.status(400).json({ error: 'each entry needs a numeric place_id' });
 
-      // An entry may carry either field, or both - the rating screen lets a
-      // rep star a place without re-rating it, and vice versa. An ABSENT key
-      // means "leave this one alone", which is why each field is built into
-      // the update object conditionally rather than defaulted.
+      // An ABSENT key means "leave this one alone", which is why each field
+      // is built into the update object conditionally rather than defaulted.
       const update = {};
       if ('seed' in entry) {
         const seedErr = capacitySeedError(entry.seed);
@@ -550,7 +553,6 @@ router.post('/rate-capacity', async (req, res, next) => {
         update.capacity_seed = clearing ? null : Number(entry.seed);
         update.capacity_seeded_at = clearing ? null : orgToday();
       }
-      if ('is_key_account' in entry) update.is_key_account = !!entry.is_key_account;
       // The `Never` choice on the rating screen. Sent as its own key rather
       // than inferred from a seed of 0, because `occasional` is ALSO 0 - "a
       // few a year" and "not at all" are the same integer and only this field
@@ -567,7 +569,7 @@ router.post('/rate-capacity', async (req, res, next) => {
       }
 
       if (!Object.keys(update).length) {
-        return res.status(400).json({ error: `place ${placeId}: entry changes nothing - send seed, is_key_account, refers_to_homecare, or any combination` });
+        return res.status(400).json({ error: `place ${placeId}: entry changes nothing - send seed, refers_to_homecare, or both` });
       }
       writes.push({ id: placeId, update });
     }
@@ -608,11 +610,11 @@ router.post('/rate-capacity', async (req, res, next) => {
 // show which bucket a choice lands in instead of hardcoding it.
 router.get('/meta/filters', async (req, res, next) => {
   try {
-    const [categories, allCategories, regions, keyAccountRow] = await Promise.all([
+    const [categories, allCategories, regions, allStarRow] = await Promise.all([
       knex('places').distinct('category').whereNotNull('category').orderBy('category').pluck('category'),
       knex('categories').orderBy('name').pluck('name'),
       knex('places').distinct('region').whereNotNull('region').orderBy('region').pluck('region'),
-      knex('places').where({ is_key_account: true }).count({ n: '*' }).first(),
+      knex('places').where({ is_all_star: true }).count({ n: '*' }).first(),
     ]);
     res.json({
       categories,
@@ -621,12 +623,9 @@ router.get('/meta/filters', async (req, res, next) => {
       capacityLevels: CAPACITY_LEVELS,
       seedChoices: schedulingConfig.CAPACITY_SEED_VALUES,
       capacityThresholds: schedulingConfig.CAPACITY_THRESHOLDS,
-      // The key account scarcity pair. The count is what keeps this flag from
-      // drifting into meaninglessness the way ⭐ Priority did - it has to be
-      // visible wherever the flag is set, so it ships alongside the target
-      // rather than being something each screen counts for itself.
-      keyAccountCount: Number(keyAccountRow.n) || 0,
-      keyAccountTarget: schedulingConfig.KEY_ACCOUNT_TARGET,
+      // Shown beside the All-stars filter option. Just a count: the flag has
+      // no target since it became display-only (focus-lists-spec.md §3.5).
+      allStarCount: Number(allStarRow.n) || 0,
     });
   } catch (err) {
     next(err);

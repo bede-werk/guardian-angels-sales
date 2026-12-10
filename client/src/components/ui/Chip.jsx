@@ -58,15 +58,14 @@ export function CapacityChip({ level, overridden, notQualified }) {
   );
 }
 
-// One of the handful of places (KEY_ACCOUNT_TARGET, ~6) we have decided to
-// invest in regardless of what the numbers say yet - places.is_key_account.
-// Deliberately a star: it's the same judgment the retired ⭐ Priority flag
-// was reaching for, now with a defined meaning, a real effect on cadence
-// (one capacity row up, so a shorter gap between visits), and a visible
-// count protecting its scarcity. Called all-star until 2026-09-04.
-export function KeyAccountChip({ isKeyAccount }) {
-  if (!isKeyAccount) return null;
-  return <span className="badge key-account" title="Key account: one of the few places we have decided to invest in regardless of what the numbers say yet. Lifts its visit cadence unless it is already at the top.">★ Key account</span>;
+// places.is_all_star - "one of our prized places", set by hand by any rep.
+// Display only: nothing in the ranker reads it, and it has no target count
+// (focus-lists-spec.md §3.5). It was the Key account flag, with a cadence
+// lift, until 2026-12-10; the "places we are betting on" job moved to
+// per-rep focus lists.
+export function AllStarChip({ isAllStar }) {
+  if (!isAllStar) return null;
+  return <span className="badge all-star" title="All-star: one of our prized places. A label only - it does not change how often the place is visited.">⭐ All-star</span>;
 }
 
 // The rep's OWN capacity rating, as opposed to CapacityChip's computed level

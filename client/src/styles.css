@@ -269,10 +269,10 @@ label.field { display: block; font-size: 12px; color: var(--muted); margin-botto
   text-decoration: line-through;
   text-decoration-thickness: 1px;
 }
-/* Key account (places.is_key_account) - mauve, the app's "pay attention" colour.
+/* All-star (places.is_all_star) - mauve, the app's "pay attention" colour.
    Distinct from the cap-* family on purpose: it is not a capacity level, it
-   is the flag that overrides one. */
-.badge.key-account { background: var(--mauve-tint-1); color: var(--mauve); }
+   is a hand-set label that sits beside one. */
+.badge.all-star { background: var(--mauve-tint-1); color: var(--mauve); }
 
 /* Rotation band (DueChip) - which band of the rotation put a stop on the day.
    Promise shares the commitment badge's blue; Due is the teal every good

@@ -19,8 +19,9 @@
 // All three columns (tier, is_priority, priority_score) were dropped in
 // migration 20260825000000. Don't reintroduce them - the questions they were
 // reaching for are answered by places.capacity_seed (how much can this place
-// send) and places.is_key_account (is it one of the ~6 we have decided to
-// invest in).
+// send) and, since 2026-12-10, per-rep focus lists (are we betting on it
+// right now - focus-lists-spec.md). places.is_all_star is a display-only
+// "prized place" flag with no ranking effect.
 
 // Rough "side of town" bucket for Lincoln, used to cluster a day's route.
 // Falls back to the city name for out-of-town places (Beatrice, Waverly, etc.).

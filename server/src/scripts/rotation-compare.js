@@ -16,16 +16,26 @@
 
 const knex = require('../db/knex');
 const { buildCandidatePool } = require('../services/scheduleDraft');
-const { eligibility, targetCadenceDays, bumpCapacityLevel, daysSince, compareRankKeys, rankCandidates } = require('../services/schedulingEngine');
+const { eligibility, targetCadenceDays, daysSince, compareRankKeys, rankCandidates } = require('../services/schedulingEngine');
 const { generateDraft } = require('../services/scheduleGenerator');
 const cfg = require('../config/scheduling');
 const { orgToday } = require('../services/orgDate');
 
 const LEGACY = { NEGLECT_MULTIPLIER: 2, EXPLORATION_AGING_DAYS: 90 };
 
+// The legacy ranker's one-row all-star lift, frozen here because the engine
+// no longer has it (focus-lists-spec.md §3.5 removed the flag's cadence
+// effect). On 2026-09-03 the column was places.is_all_star, which is its name
+// again; since migration 20261210010000 cleared it, this is inert on real
+// data, as the old flag would be today.
+const LEGACY_NEXT_LEVEL_UP = { low: 'medium', medium: 'high' };
+function legacyBump(level, place) {
+  return place.is_all_star ? LEGACY_NEXT_LEVEL_UP[level] ?? level : level;
+}
+
 function legacyUrgency(c, today) {
   if (!c.lastVisitDate) return Infinity;
-  let cadence = targetCadenceDays(bumpCapacityLevel(c.capacityLevel, !!(c.place.is_key_account ?? c.place.is_key_account)), c.relationshipLevel, cfg);
+  let cadence = targetCadenceDays(legacyBump(c.capacityLevel, c.place), c.relationshipLevel, cfg);
   if (c.recentCompletedCount >= cfg.FATIGUE_THRESHOLD) cadence *= cfg.FATIGUE_MULTIPLIER;
   return daysSince(c.lastVisitDate, today) / cadence;
 }
@@ -41,7 +51,7 @@ function legacyRankKey(c, today) {
   const u = legacyUrgency(c, today);
   if (!inExploration && u >= LEGACY.NEGLECT_MULTIPLIER) return [1, u];
   if (inExploration) {
-    const level = bumpCapacityLevel(c.capacityLevel, !!(c.place.is_key_account ?? c.place.is_key_account));
+    const level = legacyBump(c.capacityLevel, c.place);
     const daysWaiting = c.place.exploration_eligible_since ? daysSince(c.place.exploration_eligible_since, today) : 0;
     return [2, -legacyExplorationRank({ level, confidence: c.capacityConfidence, daysWaiting }), c.place.capacity_seed ?? -1, -c.place.id];
   }
