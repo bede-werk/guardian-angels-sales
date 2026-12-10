@@ -4,6 +4,7 @@ import Button from './ui/Button';
 import PersonModal from './PersonModal';
 import AssignPersonModal from './AssignPersonModal';
 import useClosingTransition from '../hooks/useClosingTransition';
+import FocusOwnerNotice from './FocusOwnerNotice';
 
 // The only two things that can honestly have happened on a trip where the rep
 // met no one: nothing, or materials got left with nobody to hand them to.
@@ -653,6 +654,9 @@ export default function VisitLogModal({ visit, placeId, placeName, initialPerson
           </div>
         ) : (
           <div className="modal-body">
+            {/* The visit's own rep when editing a scheduled stop, otherwise
+                whoever is logging it now (the same rule save() uses). */}
+            <FocusOwnerNotice placeId={resolvedPlaceId} repId={visit?.user_id ?? userId} />
             {status !== 'planned' && (
               <div>
                 <label className="field" htmlFor={`${uid}-date`}>Date</label>

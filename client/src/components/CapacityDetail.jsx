@@ -15,6 +15,7 @@ import React, { useEffect, useState } from 'react';
 import { formatDate, today, CAPACITY_LABELS } from '../api';
 import Button from './ui/Button';
 import { CapacityChip } from './ui/Chip';
+import { possessive } from '../focus';
 
 const LEVELS = ['high', 'medium', 'low'];
 
@@ -89,13 +90,21 @@ function sourceExplanation(capacity) {
 // old layout could show "Never pre-qualified - estimated from category."
 // AND a separate "Never pre-qualified." line for the same place - this
 // replaces both with one sentence per case).
-function capacitySummary(capacity) {
+//
+// `focus` is the place's focus-list entry, if any (focus-lists-spec.md §3.3):
+// a focus place that said it doesn't refer stays in the route planner,
+// because the rep chose it, so "out of the route planner" would be false.
+function capacitySummary(capacity, focus = null) {
   const { confidence, declared, isOverridden, override, qualified } = capacity;
   // Qualification leads, because it is a bigger fact than the rate: a
   // disqualified place is out of the route planner entirely, and explaining
   // where its ~0/month came from would bury that under an irrelevance.
   if (qualified === false) {
     const asked = declared && declared.refersToHomecare === false && confidence === 'fresh';
+    if (focus) {
+      const said = asked ? 'They told us they don\'t refer to homecare' : 'Rated as never referring to homecare';
+      return `${said}, but it is on ${possessive(focus.user_name)} focus list, so the route planner still proposes it. Remove it from the list to take it out.`;
+    }
     return asked
       ? `They told us they don't refer to homecare${declared.observedAt ? ` (${relativeAge(declared.observedAt)})` : ''}. We'll ask again a year on.`
       : "Rated as never referring to homecare - out of the route planner. Re-rate this place to put it back in.";
@@ -254,7 +263,7 @@ export function PlaceCapacity({
           <div className="tiny muted">Computed: {CAPACITY_LABELS[computedLevel]}</div>
         </div>
       ) : (
-        <div className="tiny muted">{capacitySummary(capacity)}</div>
+        <div className="tiny muted">{capacitySummary(capacity, place?.focus)}</div>
       )}
 
       {!editingOverride && addingObservation && (

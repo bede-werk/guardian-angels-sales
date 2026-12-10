@@ -53,7 +53,7 @@ const SECTIONS = [
     title: 'Visit Cadence',
     icon: '🔁',
     blurb:
-      'How often each place should be visited. This is the core of the route planner: every place has a cadence from this table and a next-due date counted from its last visit (or from the day it entered the book, if nobody has been yet). A day is built from what is due - shortest cadence first, then most overdue - and topped up with whatever nearby is closest to coming due. The cadence is also the name a place wears in the app: Weekly, Every 3 weeks, Monthly, Quarterly.',
+      'How often each place should be visited. This is the core of the route planner: every place has a cadence from this table and a next-due date counted from its last visit (or from the day it entered the book, if nobody has been yet). A day is built from what is due - shortest cadence first, then most overdue - and topped up with whatever nearby is closest to coming due. The cadence is also the name a place wears in the app: Weekly, Every 3 weeks, Monthly, Quarterly. A place on a rep\'s focus list does not use this table: it runs on the cadence the rep picked for it (see Focus Lists below), and this table applies again the moment it leaves the list.',
     groups: [
       {
         id: 'cadence-table',
@@ -110,12 +110,44 @@ const SECTIONS = [
       {
         id: 'cadence-zone',
         title: 'Choosing the Day\'s Area',
-        blurb: 'When no promise is due, a day goes to the part of town with the most due work in it. Each due place counts for this number divided by its cadence, so a due Weekly place weighs about thirteen times a due Quarterly one. The Somewhere Else control on a proposed day still overrides the pick.',
+        blurb: 'When no promise is due, a day goes to the part of town with the most due work in it. Each due place counts for this number divided by its cadence, so a due Weekly place weighs about thirteen times a due Quarterly one. The rep\'s own due focus places are counted first and on their own: any area holding one beats every area holding none, and the shared pool only decides between areas once that is settled. The Somewhere Else control on a proposed day still overrides the pick.',
         fields: [
           { key: 'scheduling.ZONE_WEIGHT_BASE', label: 'Area weight base', unit: 'points', type: 'integer', min: 1, max: 3650,
             help: 'A due place is worth this many points divided by its cadence in days. At 90: a due Weekly place scores 12.9, Every 3 weeks scores 4.3, Quarterly scores 1. Only the ratio between cadences matters, so this rarely needs touching.',
             raise: 'No change to which area wins - every place scales together.',
             lower: 'No change to which area wins - every place scales together.' },
+        ],
+      },
+    ],
+  },
+
+  // ------------------------------------------------------------ focus lists
+  // focus-lists-spec.md §4. FOCUS_CADENCE_CHOICES (7/14/21/30) is a code
+  // constant, not a field here: the default has to be one of the choices a
+  // rep can pick, so it is a select over exactly those.
+  {
+    id: 'focus',
+    title: 'Focus Lists',
+    icon: '🎯',
+    blurb:
+      'Each rep keeps a short list of the places they are betting on right now. A rep\'s due focus places come first on their route, ahead of everything except a promise that has come due; leftover time goes to the shared pool, ranked by the cadence table above. The planner never proposes another rep\'s focus places, though anyone can still plan or log a visit there by hand.',
+    groups: [
+      {
+        id: 'focus-lists',
+        title: 'Lists',
+        fields: [
+          { key: 'scheduling.FOCUS_DEFAULT_CADENCE_DAYS', label: 'Default cadence for a new focus place', type: 'select',
+            options: [
+              { value: 7, label: 'Weekly' },
+              { value: 14, label: 'Every 2 weeks' },
+              { value: 21, label: 'Every 3 weeks' },
+              { value: 30, label: 'Monthly' },
+            ],
+            help: 'The cadence a place runs on when it goes on a focus list and the rep has not picked one. A rep can change any one place by hand; this only covers the places left on the default, and changing it moves all of those at once. A focus cadence is exact: no fatigue stretch and no private-pay lift.' },
+          { key: 'scheduling.FOCUS_LIST_TARGET', label: 'Places per list', unit: 'places', type: 'integer', min: 1, max: 50,
+            help: 'A soft limit. A list above it is shown in the warning colour with its count against this number, but nothing stops a rep adding more. At the default of 10 on a weekly cadence, a list asks for about 10 visits a week.',
+            raise: 'Longer lists pass without the warning. Each extra Weekly place is another visit a week.',
+            lower: 'The warning shows sooner, nudging reps to keep their lists short.' },
         ],
       },
     ],

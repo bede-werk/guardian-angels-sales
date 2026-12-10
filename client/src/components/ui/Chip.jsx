@@ -10,6 +10,7 @@
 import React from 'react';
 import { outcomeLabel, RELATIONSHIP_LABELS, CAPACITY_LABELS, CAPACITY_RATING_LABELS, VISIT_STATUS_LABELS } from '../../api';
 import { BAND_LABELS } from '../../rotation';
+import { firstName } from '../../focus';
 
 // A visit's outcome (substantive / introduced_new / brief / materials_only /
 // unavailable / declined). Renders nothing if no outcome has been logged yet.
@@ -81,6 +82,16 @@ export function AllStarChip({ isAllStar }) {
 // also share a stored value of 0 and are separable only by
 // places.refers_to_homecare. Callers resolve the key with capacityRatingKey(),
 // which handles both cases explicitly.
+// Whose focus list a place is on (focus-lists-spec.md §7): `Focus · Nikki`.
+// Its own family, not a DueChip value: a directory row is not a proposal,
+// and "whose list" is a different question from "why is it on today's
+// route". Teal outline, so it reads as kin to the solid-teal Focus band
+// without being mistaken for it.
+export function FocusChip({ focus }) {
+  if (!focus) return null;
+  return <span className="badge focus-owner" title={`On ${focus.user_name}'s focus list`}>Focus · {firstName(focus.user_name)}</span>;
+}
+
 export function CapacityRatingChip({ ratingKey }) {
   if (!ratingKey) return null;
   return <span className={`badge rate-${ratingKey}`}>{CAPACITY_RATING_LABELS[ratingKey] || ratingKey}</span>;

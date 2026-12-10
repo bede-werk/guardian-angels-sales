@@ -19,7 +19,10 @@
 // Narrowing those three to one rep would hide real work rather than focus it.
 // (6) is org-wide too, and deliberately: the pool is shared (rotation-spec.md
 // §0), so what is due is the same list for every rep, and whoever goes first
-// takes it.
+// takes it. Its one per-rep part is `due_now.focus` (focus-lists-spec.md §5):
+// the viewing rep's own due focus places, in the order their route planner
+// would take them. The org-wide counts beside it are ranked with no rep, so
+// they are the same whoever is looking.
 const express = require('express');
 const knex = require('../db/knex');
 const dashboardConfig = require('../config/dashboard');
@@ -270,8 +273,19 @@ router.get('/', async (req, res, next) => {
     // yet due) is counted but never listed - the card is about what is due.
     // One extra pass over the book on each dashboard load; the pool builder
     // is the same one every planner call already pays for.
-    const ranked = rankCandidates(await buildCandidatePool(knex, { today: date }), { today: date, config: schedulingConfig });
+    //
+    // One pool, ranked twice: org-wide (no forUserId - focus places sit in
+    // the due band on their focus cadence, and nobody's list is excluded)
+    // for the shared counts, and for the viewer for their focus part. The
+    // pool build is the expensive half, so it is not repeated.
+    const viewerId = userId ?? req.user?.id ?? null;
+    const pool = await buildCandidatePool(knex, { today: date, forUserId: viewerId });
+    const ranked = rankCandidates(pool.map((c) => ({ ...c, forUserId: null })), { today: date, config: schedulingConfig });
     const dueNow = summariseDueNow(ranked, dashboardConfig.DUE_NOW_LIMIT);
+    if (viewerId != null) {
+      const rankedForViewer = rankCandidates(pool, { today: date, config: schedulingConfig });
+      dueNow.focus = summariseFocusDue(pool, rankedForViewer, viewerId, schedulingConfig);
+    }
 
     const route = todayVisits.filter((v) => v.status === 'planned' || v.status === 'completed');
     const drive = routeDriveEstimate(route);
@@ -433,5 +447,33 @@ function summariseDueNow(ranked, limit) {
   return { promises, due, fill, by_label, limit, items };
 }
 
+// due_now.focus (focus-lists-spec.md §5): the viewer's list in numbers, plus
+// their DUE focus places (band 1) in rank order - exactly the stops their
+// route planner would put first. `total` and `load_per_week` count every
+// active entry, including one that is snoozed or under the floor today;
+// `due` and `items` only what the planner would actually propose. Pure -
+// exported for the tests.
+function summariseFocusDue(pool, rankedForViewer, viewerId, config) {
+  const entries = pool.filter((c) => c.focus && c.focus.userId === viewerId);
+  const items = rankedForViewer
+    .filter((c) => c.explain?.band === 'focus')
+    .map((c) => ({
+      place_id: c.place.id,
+      name: c.place.name,
+      category: c.place.category,
+      region: c.place.region,
+      city: c.place.city,
+      explain: c.explain,
+    }));
+  return {
+    due: items.length,
+    total: entries.length,
+    target: config.FOCUS_LIST_TARGET,
+    load_per_week: entries.reduce((sum, c) => sum + 7 / (c.focus.cadenceDays ?? config.FOCUS_DEFAULT_CADENCE_DAYS), 0),
+    items,
+  };
+}
+
 module.exports = router;
 module.exports.summariseDueNow = summariseDueNow;
+module.exports.summariseFocusDue = summariseFocusDue;

@@ -273,6 +273,17 @@ export const api = {
     requeueFailed: () => request('/settings/distance-cache/requeue', { method: 'POST' }),
   },
 
+  // Focus lists - server/src/routes/focus.js (focus-lists-spec.md §5). Any
+  // rep may read or edit any rep's list.
+  focus: {
+    list: (userId) => request(`/focus${userId ? `?user_id=${userId}` : ''}`),
+    // { place_id, user_id?, move? } - move: true takes it off another rep's list.
+    add: (body) => request('/focus', { method: 'POST', body }),
+    setCadence: (entryId, cadenceDays) => request(`/focus/${entryId}`, { method: 'PATCH', body: { cadence_days: cadenceDays } }),
+    remove: (entryId) => request(`/focus/${entryId}`, { method: 'DELETE' }),
+    forPlace: (placeId) => request(`/focus/place/${placeId}`), // { focus: { entry_id, user_id, user_name, cadence_days } | null }
+  },
+
   // Team members - server/src/routes/users.js
   users: {
     list: () => request('/users'),

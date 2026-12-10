@@ -20,6 +20,8 @@ import AddCommitmentModal from './AddCommitmentModal';
 import DoNotVisitModal from './DoNotVisitModal';
 import CommitmentDetailModal from './CommitmentDetailModal';
 import useClosingTransition from '../hooks/useClosingTransition';
+import InlineDropdown from './ui/InlineDropdown';
+import { cadenceOptions, possessive, FOCUS_CADENCE_LABELS } from '../focus';
 
 // The Upcoming Visits card's section break: same margin-top/padding-top/
 // border-top rule .day-overview-plan uses in styles.css. Two sections in that
@@ -125,6 +127,8 @@ export default function PlaceDetail({ placeId, userId, onClose, onChanged, onDel
   // picker + warning text into one card row).
   const [planningVisit, setPlanningVisit] = useState(false);
   const [users, setUsers] = useState([]); // team list, for the assigned-rep picker (cross-rep planning, §5)
+  const [focusBusy, setFocusBusy] = useState(false); // a focus-list add/remove/move/cadence request in flight
+  const [allStarBusy, setAllStarBusy] = useState(false);
 
   async function load() {
     try {
@@ -468,6 +472,52 @@ export default function PlaceDetail({ placeId, userId, onClose, onChanged, onDel
     }
   }
 
+  // Focus lists (focus-lists-spec.md §7). Every action here works on
+  // whichever rep's list the place is on - there is no admin role (§0), the
+  // same as the dashboard card - and each one reloads the place and tells
+  // the parent, since a list change moves the place in or out of routing.
+  async function focusAction(fn) {
+    setFocusBusy(true);
+    try {
+      await fn();
+      load();
+      onChanged?.();
+    } catch (e) {
+      window.alert(e.message);
+    } finally {
+      setFocusBusy(false);
+    }
+  }
+  const addToMyFocusList = () => focusAction(() => api.focus.add({ place_id: data.id, user_id: userId }));
+  const removeFromFocusList = () => focusAction(() => api.focus.remove(data.focus.entry_id));
+  function moveFocusTo(name) {
+    const rep = users.find((u) => u.name === name);
+    if (!rep) return;
+    if (!window.confirm(`Move ${data.name} to ${possessive(rep.name)} list?`)) return;
+    focusAction(() => api.focus.add({ place_id: data.id, user_id: rep.id, move: true }));
+  }
+  function setFocusCadence(label, cadence) {
+    const days = cadence.valueFor(label);
+    if (days == null) return;
+    // The default option means "follow the default" (null), not "pin it".
+    focusAction(() => api.focus.setCadence(data.focus.entry_id, days === data.focus.default_cadence_days ? null : days));
+  }
+
+  // The header's All-star toggle (focus-lists-spec.md §3.5). Display only:
+  // nothing in the planner reads it, so no confirm.
+  async function toggleAllStar() {
+    setAllStarBusy(true);
+    try {
+      await api.updatePlace(data.id, { is_all_star: !data.is_all_star });
+      load();
+      onChanged?.();
+    } catch (e) {
+      window.alert(e.message);
+    } finally {
+      setAllStarBusy(false);
+    }
+  }
+
   // Show a lightweight loading modal while the initial fetch is in flight.
   if (!data) {
     return (
@@ -486,12 +536,15 @@ export default function PlaceDetail({ placeId, userId, onClose, onChanged, onDel
     );
   }
 
-  // Hoisted once now that `data` is known non-null: this drives four separate
+  // Hoisted once now that `data` is known non-null: this drives three separate
   // bits of the Upcoming Visits card (the "Do not visit" button, the mauve
-  // status line, the divider above Commitments, and - since 2026-08-28 - the
-  // suppression of BOTH "add a commitment" and "plan a visit"), and they must
+  // status line, and - since 2026-08-28 - the suppression of BOTH "add a
+  // commitment" and "plan a visit"), and they must
   // never disagree about whether the flag is live.
   const doNotVisitActive = isDoNotVisitActive(data);
+  const focus = data.focus;
+  const focusIsMine = !!focus && focus.user_id === userId;
+  const focusCadence = focus ? cadenceOptions(focus.default_cadence_days) : null;
 
   // Clicking the backdrop backs out of an in-progress inline notes edit
   // instead of closing the whole card out from under it - a second backdrop
@@ -516,6 +569,19 @@ export default function PlaceDetail({ placeId, userId, onClose, onChanged, onDel
           <div>
             <div className="tag-list" style={{ alignItems: 'center' }}>
               <h2 style={{ fontSize: 22 }}>{data.name}</h2>
+              {/* All-star toggle (focus-lists-spec.md §7): the chip itself is
+                  the switch - lit when set, a faint outline when not. */}
+              <button
+                type="button"
+                className={`badge ${data.is_all_star ? 'all-star' : 'all-star-off'}`}
+                onClick={toggleAllStar}
+                disabled={allStarBusy}
+                title={data.is_all_star
+                  ? 'All-star: one of our prized places. Click to clear. A label only - it does not change how often the place is visited.'
+                  : 'Mark as an all-star: one of our prized places. A label only - it does not change how often the place is visited.'}
+              >
+                {data.is_all_star ? '⭐ All-star' : '☆ All-star'}
+              </button>
               <span className="badge" style={{ background: 'var(--teal-tint-2)', color: 'var(--teal-dark)' }}>
                 {data.referral_metrics.lifetime_referrals} referral{data.referral_metrics.lifetime_referrals === 1 ? '' : 's'}
               </span>
@@ -831,6 +897,62 @@ export default function PlaceDetail({ placeId, userId, onClose, onChanged, onDel
                   mauve is this palette's "pay attention" colour (styles.css:
                   --danger is literally var(--mauve)), so it's the one worth
                   catching an eye on the way past. */}
+              {/* Focus list (focus-lists-spec.md §7) - first, because it
+                  decides whose route this place is on at all. Same shape as
+                  the snooze/do-not-visit lines below: a line of text and a
+                  small action, no banner. */}
+              <div className="tag-list" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                <div className="tiny">
+                  {!focus ? (
+                    'In the shared pool'
+                  ) : (
+                    <>
+                      On {possessive(focus.user_name)} focus list ·{' '}
+                      {focusIsMine ? (
+                        <InlineDropdown
+                          value={focusCadence.labelFor(focus.cadence_days ?? focus.default_cadence_days)}
+                          options={focusCadence.options}
+                          disabled={focusBusy}
+                          title="How often this place should be visited while it is on your list"
+                          onChange={(label) => setFocusCadence(label, focusCadence)}
+                        />
+                      ) : (
+                        FOCUS_CADENCE_LABELS[focus.cadence_days ?? focus.default_cadence_days]
+                      )}
+                    </>
+                  )}
+                </div>
+                <span className="tag-list" style={{ flex: 'unset' }}>
+                  {!focus && (
+                    <Button variant="secondary" size="small" onClick={addToMyFocusList} disabled={focusBusy} title="Put this place on your focus list - it comes first on your route once due">
+                      Add to My Focus List
+                    </Button>
+                  )}
+                  {focus && (
+                    <>
+                      <Button variant="secondary" size="small" onClick={removeFromFocusList} disabled={focusBusy} title="Take this place off the list - it goes back to the shared pool">
+                        Remove from List
+                      </Button>
+                      <span className="tiny">
+                        <InlineDropdown
+                          value=""
+                          placeholder="Move to…"
+                          options={users.filter((u) => u.id !== focus.user_id).map((u) => u.name)}
+                          disabled={focusBusy}
+                          title="Move this place to another rep's focus list"
+                          onChange={moveFocusTo}
+                        />
+                      </span>
+                    </>
+                  )}
+                </span>
+              </div>
+              {focus && data.capacity?.qualified === false && (
+                <div className="focus-flag">
+                  Said they don't refer ·{' '}
+                  <button type="button" onClick={removeFromFocusList} disabled={focusBusy} title="Take this place off the list">remove?</button>
+                </div>
+              )}
               {isSnoozeActive(data) && (
                 <div className="tag-list" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
                   <div className="tiny">Snoozed - out of routing until {formatDate(data.snooze_until)}.</div>
@@ -861,18 +983,12 @@ export default function PlaceDetail({ placeId, userId, onClose, onChanged, onDel
                   commitment constrains the PLANNER going forward - the same
                   reason snooze/do-not-visit live in this card.
 
-                  The divider above it only appears when a suppression line
-                  actually is above it - with neither flag set, Commitments is
-                  the card's first section and there is nothing to divide it
-                  from. Keyed to EITHER flag, not to do-not-visit alone (Bede,
-                  2026-08-25): the two lines are visually identical siblings,
-                  so a divider that appeared under one and not the other read
-                  as a bug rather than as a distinction. What separates them is
-                  the mauve, not the rule below them. It hangs off a wrapper
-                  here rather than off a border-BOTTOM on the last line above,
-                  since there can be one line up there or two - one place to
-                  put the rule, not the same conditional on two rows. */}
-              <div style={isSnoozeActive(data) || doNotVisitActive ? DIVIDER_ABOVE : undefined}>
+                  The divider above it used to appear only when a snooze or
+                  do-not-visit line sat above it (keyed to EITHER flag, Bede
+                  2026-08-25, since the two lines are visual siblings). Since
+                  focus lists (2026-12-10) the focus line is always above it,
+                  so the divider always shows - same rule, now always met. */}
+              <div style={DIVIDER_ABOVE}>
                 <PlaceCommitments
                   commitments={data.commitments}
                   canAdd={!doNotVisitActive}

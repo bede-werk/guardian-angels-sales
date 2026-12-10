@@ -354,9 +354,72 @@ describe('GET /api/dashboard', () => {
     });
 
     test('is the same list for every rep - the pool is shared', async () => {
-      const a = await get(1);
-      const b = await get(2);
-      assert.deepEqual(b.due_now, a.due_now);
+      // Everything but `focus`, the one per-rep part (focus-lists-spec.md §5).
+      const { focus: _fa, ...a } = (await get(1)).due_now;
+      const { focus: _fb, ...b } = (await get(2)).due_now;
+      assert.deepEqual(b, a);
+    });
+  });
+
+  // focus-lists-spec.md test 12: due_now.focus is the viewer's own band 1,
+  // exactly as their ranker has it, and the org-wide counts beside it do not
+  // move with who is looking.
+  describe('due_now.focus (focus-lists-spec.md test 12)', () => {
+    const { buildCandidatePool } = require('../services/scheduleDraft');
+    const { rankCandidates } = require('../services/schedulingEngine');
+    const schedulingConfig = require('../config/scheduling');
+
+    before(async () => {
+      await testKnex('places').whereIn('id', [1, 2, 3]).update({ created_at: `${TODAY} 12:00:00` });
+      await testKnex('places').insert([
+        // Long in the book, never visited: due on any cadence.
+        { id: 5, name: 'Rep A Due Weekly', category: 'Hospice', city: 'Lincoln', created_at: '2098-01-01 12:00:00' },
+        { id: 6, name: 'Rep A Due Monthly', category: 'Hospice', city: 'Lincoln', created_at: '2098-01-01 12:00:00' },
+        // Just entered: not yet due, so on the list but not in `items`.
+        { id: 7, name: 'Rep A Not Yet', category: 'Hospice', city: 'Lincoln', created_at: `${TODAY} 12:00:00` },
+        { id: 8, name: 'Rep B Due', category: 'Hospice', city: 'Lincoln', created_at: '2098-01-01 12:00:00' },
+      ]);
+      await testKnex('focus_list_entries').insert([
+        { place_id: 5, place_name: 'Rep A Due Weekly', user_id: 1, cadence_days: null },
+        { place_id: 6, place_name: 'Rep A Due Monthly', user_id: 1, cadence_days: 30 },
+        { place_id: 7, place_name: 'Rep A Not Yet', user_id: 1, cadence_days: 14 },
+        { place_id: 8, place_name: 'Rep B Due', user_id: 2, cadence_days: null },
+      ]);
+    });
+    after(async () => {
+      await testKnex('focus_list_entries').del();
+      await testKnex('places').whereIn('id', [5, 6, 7, 8]).del();
+    });
+
+    test('matches the ranker for the viewer: their due focus places, in band-1 order', async () => {
+      const f = (await get(1)).due_now.focus;
+      const pool = await buildCandidatePool(testKnex, { today: TODAY, forUserId: 1 });
+      const expected = rankCandidates(pool, { today: TODAY, config: schedulingConfig })
+        .filter((c) => c.explain.band === 'focus')
+        .map((c) => c.place.id);
+      assert.deepEqual(expected, [5, 6], 'Weekly before Monthly');
+      assert.deepEqual(f.items.map((i) => i.place_id), expected);
+      assert.ok(f.items.every((i) => i.explain.band === 'focus' && i.explain.focus.mine));
+      assert.equal(f.due, 2);
+      assert.equal(f.total, 3, 'the not-yet-due entry still counts toward the list');
+      assert.equal(f.target, schedulingConfig.FOCUS_LIST_TARGET);
+      assert.ok(Math.abs(f.load_per_week - (7 / 7 + 7 / 30 + 7 / 14)) < 1e-9);
+    });
+
+    test('each rep sees their own list', async () => {
+      const f = (await get(2)).due_now.focus;
+      assert.deepEqual(f.items.map((i) => i.place_id), [8]);
+      assert.equal(f.total, 1);
+    });
+
+    test('the pool counts are unchanged by who is viewing, and focus places sit in them as due', async () => {
+      const { focus: _fa, ...a } = (await get(1)).due_now;
+      const { focus: _fb, ...b } = (await get(2)).due_now;
+      assert.deepEqual(b, a);
+      const listed = a.items.filter((i) => [5, 6, 8].includes(i.place_id));
+      assert.equal(listed.length, 3, 'every due focus place, whoever owns it, is in the shared due list');
+      assert.ok(listed.every((i) => i.explain.band === 'due'), 'org-wide there is no focus band');
+      assert.equal(a.items.find((i) => i.place_id === 6).explain.cadenceLabel, 'Monthly', 'on its focus cadence');
     });
   });
 

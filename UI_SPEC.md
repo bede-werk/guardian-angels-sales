@@ -102,7 +102,8 @@ audit and is worth getting right per-case rather than by rote.
 ## Status/level chips (colored pill labels)
 
 Audited 2026-08-22 when the Visits tab needed a fourth family; a sixth
-(`DueChip`) arrived with the rotation on 2026-09-04. All six live in
+(`DueChip`) arrived with the rotation on 2026-09-04, and `FocusChip` with
+focus lists on 2026-12-10. All of them live in
 `client/src/components/ui/Chip.jsx` and share one visual language: a `.badge`
 base class plus a `-{value}` suffix picking the color, always three tints per
 family (best/neutral/worst, or a direct semantic mapping for statuses).
@@ -133,7 +134,23 @@ family (best/neutral/worst, or a direct semantic mapping for statuses).
   is this here", which no existing family asks. Promise borrows the
   commitment badge's blue so the two read as one idea, due takes the "good"
   teal, and nearby is the neutral grey - a fill stop is not a lesser stop,
-  just a different reason.
+  just a different reason. A fourth value, **`focus`** ("Focus"), arrived
+  with focus lists on 2026-12-10 (`focus-lists-spec.md` §7): a due place on
+  this rep's own focus list. Solid teal with white text - Due's hue turned
+  up, because it is the same reason to go plus "it's yours", and it ranks
+  ahead of Due.
+- **`FocusChip`** (`.badge.focus-owner`), added 2026-12-10 - whose focus list
+  a place is on, `Focus · Nikki`, on Places rows. Its own family rather than
+  a DueChip value: a directory row is not a proposal, and "whose list" is a
+  different question from "why is it on today's route". A teal outline (white
+  fill, teal text, teal-tint ring) so it reads as kin to the solid Focus band
+  without being mistaken for it.
+- **`AllStarChip`** (`.badge.all-star`, mauve) - the display-only "one of our
+  prized places" flag. On PlaceDetail's header the chip itself is the toggle
+  (a `<button class="badge">`): lit when set, a faint grey outline
+  (`.badge.all-star-off`) when not. Elsewhere a bare ⭐ beside a name stands
+  in for it where a full chip would crowd the row (stops, suggestions, the
+  dashboard's lists).
 - **`StatusChip`** (`.badge.st-*`), new - a visit's status (planned/completed/
   skipped/snoozed). Completed reuses the "good" teal; planned reuses the
   neutral blue; skipped is grey (a passive lapse, not a verdict - see

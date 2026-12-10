@@ -46,7 +46,13 @@ function capacityRank(level) {
 function focusSummary(f, { withEntryId = false } = {}) {
   if (!f) return null;
   const out = { user_id: f.userId, user_name: f.userName, cadence_days: f.cadenceDays };
-  if (withEntryId) out.entry_id = f.entryId;
+  if (withEntryId) {
+    // The single-place view (PlaceDetail) also gets the Settings default, so
+    // its cadence dropdown can mark "· default" without a second request.
+    // Read at call time (THE ONE RULE).
+    out.entry_id = f.entryId;
+    out.default_cadence_days = schedulingConfig.FOCUS_DEFAULT_CADENCE_DAYS;
+  }
   return out;
 }
 

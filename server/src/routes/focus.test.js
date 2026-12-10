@@ -85,6 +85,23 @@ after(async () => {
   await testKnex.destroy();
 });
 
+describe('GET /api/focus/place/:placeId', () => {
+  test('names the owner of a place on a list, and null for a pool place', async () => {
+    const onList = await newPlace();
+    const pool = await newPlace();
+    await call(LISA, 'POST', '/api/focus', { place_id: onList });
+    const res = await call(NIKKI, 'GET', `/api/focus/place/${onList}`);
+    assert.equal(res.status, 200);
+    const { focus } = await res.json();
+    assert.equal(focus.user_id, LISA);
+    assert.equal(focus.user_name, 'Lisa Marks');
+    assert.equal(focus.cadence_days, null);
+    assert.ok(focus.entry_id);
+    assert.deepEqual(await (await call(NIKKI, 'GET', `/api/focus/place/${pool}`)).json(), { focus: null });
+    assert.equal((await call(NIKKI, 'GET', '/api/focus/place/abc')).status, 400);
+  });
+});
+
 describe('/api/focus', () => {
   test('POST defaults to my own list: 201 when opened, 200 when already there', async () => {
     const placeId = await newPlace();
@@ -236,7 +253,7 @@ describe('test 14 - GET /api/places?focus=', () => {
   test('GET /api/places/:id carries focus with its entry id', async () => {
     const detail = await (await call(BEDE, 'GET', `/api/places/${lisas}`)).json();
     const entry = await testKnex('focus_list_entries').where({ place_id: lisas }).whereNull('removed_at').first();
-    assert.deepEqual(detail.focus, { user_id: LISA, user_name: 'Lisa Marks', cadence_days: 14, entry_id: entry.id });
+    assert.deepEqual(detail.focus, { user_id: LISA, user_name: 'Lisa Marks', cadence_days: 14, entry_id: entry.id, default_cadence_days: 7 });
     const poolDetail = await (await call(BEDE, 'GET', `/api/places/${pooled}`)).json();
     assert.equal(poolDetail.focus, null);
   });

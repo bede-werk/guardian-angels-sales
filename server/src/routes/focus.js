@@ -6,7 +6,7 @@
 // how Bede sets up the first lists. added_by / removed_by record who did it.
 const express = require('express');
 const knex = require('../db/knex');
-const { listForUser, addToList, setCadence, removeFromList } = require('../services/focusLists');
+const { listForUser, addToList, setCadence, removeFromList, activeFocusByPlace } = require('../services/focusLists');
 
 const router = express.Router();
 
@@ -21,6 +21,21 @@ router.get('/', async (req, res, next) => {
   try {
     const userId = req.query.user_id !== undefined && req.query.user_id !== '' ? req.query.user_id : req.user.id;
     res.json(await listForUser(knex, userId));
+  } catch (err) {
+    send(res, next, err);
+  }
+});
+
+// GET /api/focus/place/:placeId - whose list one place is on, if anyone's:
+// { focus: { entry_id, user_id, user_name, cadence_days } | null }. A cheap
+// lookup for the forms that plan or log a visit, so they can say "On Lisa's
+// focus list" before the rep saves, without loading the whole place.
+router.get('/place/:placeId', async (req, res, next) => {
+  try {
+    const placeId = Number(req.params.placeId);
+    if (!Number.isInteger(placeId) || placeId <= 0) return res.status(400).json({ error: 'placeId must be a positive integer' });
+    const f = (await activeFocusByPlace(knex, [placeId])).get(placeId);
+    res.json({ focus: f ? { entry_id: f.entryId, user_id: f.userId, user_name: f.userName, cadence_days: f.cadenceDays } : null });
   } catch (err) {
     send(res, next, err);
   }

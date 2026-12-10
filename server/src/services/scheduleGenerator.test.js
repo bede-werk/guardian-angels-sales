@@ -262,14 +262,14 @@ describe('fillDayFromZone', () => {
       assert.equal(result.stops.length, 1, 'the regressive re-optimize result should be rejected, keeping the original single packed stop');
     });
 
-    test('droppedCommitments surfaces a commitment trimmed by the budget after the optimizer resequences it out', async () => {
+    // Before 2026-12-10 this test pinned the opposite: the optimizer put the
+    // commitment last, the tight budget cut it, and droppedCommitments
+    // reported it. A due promise (and a rep's due focus place) is now
+    // protected - see fillDayFromZone's PROTECTED STOPS note - so the
+    // lower-ranked stop gives way instead.
+    test('a commitment the optimizer sequences last is kept; the lower-ranked stop gives way', async () => {
       const commitmentPlace = candidate(place(1, { region: 'East Lincoln', capacity_status: 'verified', capacity_level: 'low' }), { rankKey: [TIERS.PROMISE, 5] });
       const otherPlace = candidate(place(2, { region: 'East Lincoln', capacity_status: 'verified', capacity_level: 'low' }));
-
-      // The optimizer sequences the commitment LAST despite rank order
-      // putting it first in the input - the accepted sequencing tradeoff -
-      // but here the tight budget only fits one stop, so the commitment
-      // loses its spot on the day entirely, not just its position.
       const reorderingOptimizer = async ({ stops }) => ({ orderedStops: [...stops].reverse(), legMinutes: stops.map(() => 1) });
 
       const result = await fillDayFromZone({
@@ -278,11 +278,76 @@ describe('fillDayFromZone', () => {
         homeBase: DOWNTOWN,
         budgetMinutes: 16, // fits exactly one drop_in block (1 drive + 7 + 3 + 5), not two
         optimizeRoute: reorderingOptimizer,
-        routeOptimizerConfig: { MIN_TOPUP_MINUTES: 1000 }, // disable top-up so it can't rescue the commitment, isolating this check
+        routeOptimizerConfig: { MIN_TOPUP_MINUTES: 1000 },
       });
 
-      assert.deepEqual(result.stops.map((s) => s.place_id), [2], 'the optimizer put the commitment last, so the tight budget packed the other stop instead');
-      assert.deepEqual(result.droppedCommitments.map((s) => s.place_id), [1], 'the dropped commitment should be surfaced, not silently lost');
+      assert.deepEqual(result.stops.map((s) => s.place_id), [1]);
+      assert.deepEqual(result.droppedCommitments, []);
+    });
+
+    test('droppedCommitments still surfaces a promise when the protected stops cannot all fit on their own', async () => {
+      const promiseA = candidate(place(1, { region: 'East Lincoln', capacity_status: 'verified', capacity_level: 'low' }), { rankKey: [TIERS.PROMISE, 9] });
+      const promiseB = candidate(place(2, { region: 'East Lincoln', capacity_status: 'verified', capacity_level: 'low' }), { rankKey: [TIERS.PROMISE, 5] });
+      const reorderingOptimizer = async ({ stops }) => ({ orderedStops: [...stops].reverse(), legMinutes: stops.map(() => 1) });
+
+      const result = await fillDayFromZone({
+        candidates: [promiseA, promiseB],
+        zone: 'East Lincoln',
+        homeBase: DOWNTOWN,
+        budgetMinutes: 16,
+        optimizeRoute: reorderingOptimizer,
+        routeOptimizerConfig: { MIN_TOPUP_MINUTES: 1000 },
+      });
+
+      assert.equal(result.stops.length, 1);
+      assert.equal(result.droppedCommitments.length, 1, 'one promise had to go, and it is reported, not silently lost');
+    });
+
+    test('a due focus place the optimizer sequences last is kept: the lowest-ranked pool stops give way first', async () => {
+      const low = (id) => place(id, { region: 'East Lincoln', capacity_status: 'verified', capacity_level: 'low' });
+      const focus = candidate(low(1), { rankKey: [TIERS.FOCUS, -7, 2, -1] });
+      const pool = [2, 3, 4].map((id) => candidate(low(id), { rankKey: [TIERS.DUE, -7, 2, -id] }));
+      // Always routes the focus place last, as the real optimizer did for
+      // Bridge to Better Living at the edge of its zone.
+      const focusLast = async ({ stops }) => {
+        const order = [...stops.filter((st) => st.place_id !== 1), ...stops.filter((st) => st.place_id === 1)];
+        return { orderedStops: order, legMinutes: order.map(() => 1) };
+      };
+
+      const result = await fillDayFromZone({
+        candidates: [focus, ...pool],
+        zone: 'East Lincoln',
+        homeBase: DOWNTOWN,
+        budgetMinutes: 32, // two drop_in blocks
+        optimizeRoute: focusLast,
+        routeOptimizerConfig: { MIN_TOPUP_MINUTES: 1000 },
+      });
+
+      assert.deepEqual(result.stops.map((s) => s.place_id).sort(), [1, 2], 'the focus place plus the best-ranked pool stop; 3 and 4 gave way');
+    });
+
+    test('top-up never trades a protected stop for more stops', async () => {
+      const low = (id) => place(id, { region: 'East Lincoln', capacity_status: 'verified', capacity_level: 'low' });
+      const focus = candidate(low(1), { rankKey: [TIERS.FOCUS, -7, 2, -1] });
+      const pool = [2, 3].map((id) => candidate(low(id), { rankKey: [TIERS.DUE, -7, 2, -id] }));
+      // The focus place goes last, and its leg gets long once it has company -
+      // so the top-up trial [2, 3, focus] fits two stops but not the focus one.
+      const optimizer = async ({ stops }) => {
+        const order = [...stops.filter((st) => st.place_id !== 1).reverse(), ...stops.filter((st) => st.place_id === 1)];
+        return { orderedStops: order, legMinutes: order.map((st) => (st.place_id === 1 && stops.length > 1 ? 30 : 1)) };
+      };
+
+      const result = await fillDayFromZone({
+        candidates: [focus, ...pool],
+        zone: 'East Lincoln',
+        homeBase: DOWNTOWN,
+        budgetMinutes: 50,
+        optimizeRoute: optimizer,
+        // Only the focus place goes in first; top-up then offers 2 and 3.
+        routeOptimizerConfig: { MAX_OPTIMIZE_STOPS: 1, MIN_TOPUP_MINUTES: 1 },
+      });
+
+      assert.deepEqual(result.stops.map((s) => s.place_id), [1], 'two pool stops are not worth the focus place');
     });
 
     test('droppedCommitments is empty when nothing was dropped', async () => {

@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { api, formatDate, CAPACITY_LABELS } from '../api';
-import { CapacityChip, CategoryChip, AllStarChip } from './ui/Chip';
+import { CapacityChip, CategoryChip, AllStarChip, FocusChip } from './ui/Chip';
 import Button from './ui/Button';
 import EmptyState from './ui/EmptyState';
 import PlaceDetail from './PlaceDetail';
@@ -12,7 +12,8 @@ import RateCapacityModal from './RateCapacityModal';
 // Clicking any row opens that place's full detail (PlaceDetail.jsx).
 export default function Places({ userId }) {
   const [filters, setFilters] = useState({ categories: [], allCategories: [], regions: [], capacityLevels: [], allStarCount: 0 }); // dropdown options, loaded once
-  const [q, setQ] = useState({ search: '', category: '', capacity: '', allStar: '', region: '', sort: '' }); // current filter values
+  const [q, setQ] = useState({ search: '', category: '', capacity: '', allStar: '', region: '', focus: '', sort: '' }); // current filter values
+  const [users, setUsers] = useState([]); // the team, for the Focus filter's per-rep options
   const [rows, setRows] = useState([]); // the filtered place list from the API
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -38,6 +39,10 @@ export default function Places({ userId }) {
   useEffect(() => {
     loadFilters();
   }, [loadFilters]);
+
+  useEffect(() => {
+    api.users.list().then(setUsers).catch(() => {});
+  }, []);
 
   const load = useCallback(async () => {
     const requestId = ++requestIdRef.current;
@@ -136,6 +141,19 @@ export default function Places({ userId }) {
               </select>
             </div>
             <div>
+              <label className="field">Focus</label>
+              {/* focus-lists-spec.md §7. The server takes mine / any / none
+                  or a rep's id; "Mine" is whoever is signed in. */}
+              <select value={q.focus} onChange={set('focus')}>
+                <option value="">All</option>
+                <option value="mine">Mine</option>
+                <option value="any">Anyone's</option>
+                <option value="none">Not on a list</option>
+                {users.length > 0 && <option disabled>──────────</option>}
+                {users.map((u) => <option key={u.id} value={String(u.id)}>{u.name}</option>)}
+              </select>
+            </div>
+            <div>
               <label className="field">Region</label>
               <select value={q.region} onChange={set('region')}>
                 <option value="">All</option>
@@ -189,7 +207,7 @@ export default function Places({ userId }) {
             <thead>
               <tr>
                 <th>Organization</th>
-                <th aria-label="All-star" />
+                <th aria-label="All-star and focus list" />
                 <th>Category</th>
                 <th>Capacity</th>
                 <th>Region</th>
@@ -201,7 +219,12 @@ export default function Places({ userId }) {
               {rows.map((p) => (
                 <tr key={p.id} onClick={() => setSelected(p.id)}>
                   <td><strong>{p.name}</strong></td>
-                  <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}><AllStarChip isAllStar={p.is_all_star} /></td>
+                  <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                    <span className="tag-list" style={{ justifyContent: 'flex-end', flexWrap: 'nowrap' }}>
+                      <FocusChip focus={p.focus} />
+                      <AllStarChip isAllStar={p.is_all_star} />
+                    </span>
+                  </td>
                   <td><CategoryChip category={p.category} /></td>
                   {/* capacity_qualified is the COMPUTED answer (declared +
                       seed + measured), not the raw refers_to_homecare seed

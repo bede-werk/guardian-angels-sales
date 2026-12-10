@@ -70,7 +70,10 @@ function NumberInput({ field, value, onChange, id, hideUnit }) {
 function SelectInput({ field, value, onChange, id }) {
   return (
     <div className="tunable-input">
-      <select id={id} value={value} onChange={(e) => onChange(e.target.value)}>
+      {/* A <select> only ever hands back strings; send the option's own
+          value so a numeric choice (the focus default cadence) stays a
+          number and passes the server's strict check. */}
+      <select id={id} value={value} onChange={(e) => onChange(field.options.find((o) => String(o.value) === e.target.value)?.value ?? e.target.value)}>
         {field.options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
       </select>
     </div>
@@ -224,7 +227,7 @@ function TunableRow({ field, value, defaultValue, meta, onChange, onReset, categ
 
       <div className="tunable-foot">
         <span className="tiny muted">
-          Ships as <code>{formatValue(defaultValue)}</code>
+          Ships as <code>{formatValue(defaultValue, field)}</code>
           {meta && meta.updatedByName ? ` · last changed by ${meta.updatedByName}` : ''}
         </span>
         {changed && <button type="button" className="link-button tiny" onClick={onReset}>Reset to default</button>}
@@ -236,7 +239,12 @@ function TunableRow({ field, value, defaultValue, meta, onChange, onReset, categ
 // Renders a default for the "ships as" line. Arrays and rule tables get
 // summarised rather than dumped, since the point is a quick sanity check
 // against what you've typed, not a second copy of the editor.
-function formatValue(v) {
+function formatValue(v, field) {
+  // A select shows the label a person picks ("Weekly"), not the stored value (7).
+  if (field?.type === 'select') {
+    const opt = field.options.find((o) => String(o.value) === String(v));
+    if (opt) return opt.label;
+  }
   if (Array.isArray(v)) {
     if (v.length === 0) return 'nothing selected';
     if (typeof v[0] === 'object') return `${v.length} rules`;

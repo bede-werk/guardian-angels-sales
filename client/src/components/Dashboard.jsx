@@ -18,6 +18,7 @@ import { useTunables } from '../hooks/useTunables';
 import { DueChip, CategoryChip } from './ui/Chip';
 import { whyLine, whatLine } from '../rotation';
 import PayerMix from './ui/PayerMix';
+import FocusListCard from './FocusListCard';
 import { REFERRAL_CLASS_LABELS } from '../api';
 
 // The five things the dashboard answers, in the order it answers them
@@ -442,7 +443,14 @@ export default function Dashboard({ date, userId, onNavigateToPlanner }) {
         {todayActionError && <div className="error-banner dash-today-action-error">{todayActionError}</div>}
       </div>
 
-      {/* ------------------------------------------------ 1b. Due now */}
+      {/* ---------------------------------------------- 1b. Focus list */}
+      {/* The viewer's own focus list (focus-lists-spec.md §7) - the places
+          their route planner puts first once due. Above Due Now because
+          that is the order the planner takes them in. Switchable to any
+          rep's list from the title. */}
+      <FocusListCard viewerId={userId} reloadKey={data} onOpenPlace={setSelectedPlaceId} onChanged={load} />
+
+      {/* ------------------------------------------------ 1c. Due now */}
       {/* The rotation's own answer to "where should anyone go" - org-wide,
           because the pool is shared (rotation-spec.md §0/§8). Counts are by
           cadence label and never capped; the rows are the first N in the
@@ -471,6 +479,7 @@ export default function Dashboard({ date, userId, onNavigateToPlanner }) {
                     <li key={item.place_id} className="hover-row" style={{ cursor: 'pointer' }} title="View this place" onClick={() => setSelectedPlaceId(item.place_id)}>
                       <div className="tag-list" style={{ alignItems: 'center' }}>
                         <div className="name">{item.name}</div>
+                        {item.explain?.allStar && <span title="All-star: one of our prized places">⭐</span>}
                         <DueChip band={item.explain?.band} />
                         <CategoryChip category={item.category} />
                         <span className="muted tiny">{item.region}</span>

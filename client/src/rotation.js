@@ -11,9 +11,8 @@
 //     saidNoReferrals }
 //
 // 'focus' (focus-lists-spec.md §3.6) is a due place on the list of the rep
-// the stop was ranked for. It has no entry in BAND_LABELS yet, so DueChip
-// shows nothing for it: the chip's tint is picked in Phase 4 and shown to
-// Bede first. The why-line below already speaks it.
+// the stop was ranked for. Its chip is solid teal (styles.css .badge.due-focus):
+// the same hue as Due, turned up, because it is a due place that is also yours.
 //
 // Language rule, from the no-targets decision: "Due", never "Overdue by 40
 // days", for rotation stops. Promises are the one exception and keep their
@@ -22,6 +21,7 @@ import { formatDate } from './api';
 
 export const BAND_LABELS = {
   promise: 'Promise',
+  focus: 'Focus',
   due: 'Due',
   fill: 'Nearby',
 };

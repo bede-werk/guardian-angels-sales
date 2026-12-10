@@ -85,10 +85,32 @@ function toPackableStop({ place, capacityLevel, capacityConfidence, explain = nu
 // `droppedCommitments` on the returned result lists any in-zone commitment
 // that didn't make the final packed stops, regardless of which path (or
 // which trim) is responsible.
+//
+// PROTECTED STOPS (focus-lists-spec.md §0/§3.1, 2026-12-10). The sequencing
+// tradeoff above is fine for pool stops, but the budget trim used to cut
+// whatever the optimizer happened to put LAST on the route - rank ignored -
+// so a due promise or a rep's own due focus place could lose its day to a
+// lower-ranked stop that was merely on the way. Measured on the local book
+// 2026-12-10: Lisa's Bridge to Better Living (band 1, top of the Southeast
+// zone) sat at the far edge of the route and was cut from a 4h day while
+// nine pool places made it. So: band 0 and band 1 stops in the zone are
+// protected. If a packing loses one, the lowest-ranked UNPROTECTED stop is
+// taken out of the optimizer's input and the route re-solved, until every
+// protected stop fits (or none unprotected are left - protected stops that
+// cannot all fit on their own are trimmed as before and surfaced through
+// droppedCommitments). Each re-solve is a local TSP over at most
+// MAX_OPTIMIZE_STOPS points against cached distances. topUpDay below holds
+// the same line: a top-up round may not trade a protected stop away.
+function isProtectedCandidate(c) {
+  const band = c.rankKey?.[0];
+  return band === TIERS.PROMISE || band === TIERS.FOCUS;
+}
+
 async function fillDayFromZone({ candidates, zone, homeBase, budgetMinutes, driveConfig, visitTypesConfig, optimizeRoute, routeOptimizerConfig }) {
   const inZone = candidates.filter((c) => c.place.region === zone);
   const pool = inZone.map(toPackableStop);
   const commitmentStops = inZone.filter((c) => c.rankKey?.[0] === TIERS.PROMISE).map(toPackableStop);
+  const protectedIds = new Set(inZone.filter(isProtectedCandidate).map((c) => c.place.id));
 
   let result;
   if (optimizeRoute) {
@@ -96,12 +118,27 @@ async function fillDayFromZone({ candidates, zone, homeBase, budgetMinutes, driv
     const geocodedPool = pool.filter(isGeocoded);
 
     if (geocodedPool.length > 0) {
-      const capped = geocodedPool.slice(0, cfg.MAX_OPTIMIZE_STOPS);
-      const optimized = await optimizeRoute({ start: homeBase, stops: capped }, cfg, driveConfig);
+      let capped = geocodedPool.slice(0, cfg.MAX_OPTIMIZE_STOPS);
+      let packed = null;
+      for (;;) {
+        const optimized = await optimizeRoute({ start: homeBase, stops: capped }, cfg, driveConfig);
+        if (!optimized) { packed = null; break; }
+        packed = packOptimizedTimeBlock(optimized.orderedStops, optimized.legMinutes, { start: homeBase, budgetMinutes, visitTypesConfig });
+        const packedIds = new Set(packed.stops.map((st) => st.place_id));
+        const lostProtected = capped.some((st) => protectedIds.has(st.place_id) && !packedIds.has(st.place_id));
+        if (!lostProtected) break;
+        // capped is in rank order, so the last unprotected stop is the
+        // lowest-ranked one worth giving up.
+        let drop = -1;
+        for (let i = capped.length - 1; i >= 0; i--) {
+          if (!protectedIds.has(capped[i].place_id)) { drop = i; break; }
+        }
+        if (drop < 0) break; // only protected stops left, and they do not all fit
+        capped = capped.filter((_, i) => i !== drop);
+      }
 
-      if (optimized) {
-        const packed = packOptimizedTimeBlock(optimized.orderedStops, optimized.legMinutes, { start: homeBase, budgetMinutes, visitTypesConfig });
-        result = await topUpDay(packed, geocodedPool, { homeBase, budgetMinutes, optimizeRoute, visitTypesConfig, routeOptimizerConfig: cfg, driveConfig });
+      if (packed) {
+        result = await topUpDay(packed, geocodedPool, { homeBase, budgetMinutes, optimizeRoute, visitTypesConfig, routeOptimizerConfig: cfg, driveConfig, protectedIds });
       }
     }
   }
@@ -244,7 +281,12 @@ function outOfZoneCommitments(ranked, zone) {
 // (bounded by geocodedPool's size), so it can't loop forever even though a
 // rejected whole-batch is coarser than the old one-candidate-at-a-time
 // rejection.
-async function topUpDay(packed, geocodedPool, { homeBase, budgetMinutes, optimizeRoute, visitTypesConfig, routeOptimizerConfig, driveConfig }) {
+//
+// A trial that packs more stops but loses a protected one (a due promise or
+// a due focus place already on the day - see fillDayFromZone) is rejected
+// like a trial that adds nothing: more stops is not worth the one the day
+// exists for.
+async function topUpDay(packed, geocodedPool, { homeBase, budgetMinutes, optimizeRoute, visitTypesConfig, routeOptimizerConfig, driveConfig, protectedIds = new Set() }) {
   let { stops, totalMinutes, remainingMinutes } = packed;
   const rejected = new Set();
   const prepMinutes = visitTypesConfig?.PREP_MINUTES ?? defaultVisitTypesConfig.PREP_MINUTES;
@@ -270,7 +312,9 @@ async function topUpDay(packed, geocodedPool, { homeBase, budgetMinutes, optimiz
     if (!optimized) break; // can't safely re-sequence without the optimizer; stop trying to top up
 
     const trial = packOptimizedTimeBlock(optimized.orderedStops, optimized.legMinutes, { start: homeBase, budgetMinutes, visitTypesConfig });
-    if (trial.stops.length <= stops.length) {
+    const trialIds = new Set(trial.stops.map((st) => st.place_id));
+    const losesProtected = stops.some((st) => protectedIds.has(st.place_id) && !trialIds.has(st.place_id));
+    if (trial.stops.length <= stops.length || losesProtected) {
       for (const stop of batch) rejected.add(stop.place_id); // real drive time ruled out the whole batch - don't retry these
       continue;
     }
