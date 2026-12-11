@@ -256,7 +256,12 @@ router.get('/', async (req, res, next) => {
           .leftJoin('places as p', 'p.id', 'r.place_id')
           .where('r.referral_date', '>=', referralCutoff)
           .select(
-            knex.raw('SUM(CASE WHEN p.is_internal = 1 OR p.is_internal = true THEN 1 ELSE 0 END) as internal_count'),
+            // `WHEN p.is_internal`, not `= 1`: Postgres has no boolean =
+            // integer operator, so `= 1` made the whole dashboard 500 there
+            // (found 2026-12-11 against a restored copy of production). A
+            // bare boolean test works on both engines; NULL (no place) is
+            // not internal.
+            knex.raw('SUM(CASE WHEN p.is_internal THEN 1 ELSE 0 END) as internal_count'),
             knex.raw('COUNT(*) as total')
           )
           .first(),
@@ -396,8 +401,17 @@ router.get('/', async (req, res, next) => {
 // and the SELECT alias must not have one, so they are separate functions -
 // folding them into one string is what put a single-referral partner at the
 // top of the leaderboard on 2026-09-04.
+//
+// Each weight is CAST to a float. Postgres types a CASE's untyped
+// placeholders from its other arms, and `ELSE 0` made them integers, so the
+// default va weight of 0.6 failed with `invalid input syntax for type
+// integer: "0.6"` and the whole dashboard returned 500. SQLite has no such
+// rule, so the test suite cannot catch this; it was found by booting against
+// a restored copy of production on 2026-12-11. "DOUBLE PRECISION" is a float
+// on both engines (SQLite gives it REAL affinity).
 function classValueSql(column) {
-  return `SUM(CASE ${column} WHEN 'private_pay' THEN ? WHEN 'va' THEN ? WHEN 'medicaid_waiver' THEN ? ELSE 0 END)`;
+  const w = 'CAST(? AS DOUBLE PRECISION)';
+  return `SUM(CASE ${column} WHEN 'private_pay' THEN ${w} WHEN 'va' THEN ${w} WHEN 'medicaid_waiver' THEN ${w} ELSE 0.0 END)`;
 }
 function classValueOrderSql(column) {
   return `${classValueSql(column)} desc`;
