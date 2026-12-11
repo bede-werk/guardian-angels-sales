@@ -1,9 +1,10 @@
 // Tunables for the route-planning scoring engine (services/schedulingEngine.js).
-// Plain module, not a DB table - matches this codebase's existing convention
-// for tunables (see scheduler.js's DEFAULT_VISIT_MINUTES etc). NEGLECT_MULTIPLIER
-// and CADENCE_DAYS are the two values most likely to want live editing later;
-// keeping them as named constants here means a future settings-table phase can
-// lift them out without touching the engine itself.
+// Plain module whose values the settings page (services/settings.js) mutates
+// in place - read them at call time, never destructure at require time.
+//
+// 2026-09-04: NEGLECT_MULTIPLIER and EXPLORATION_AGING_DAYS are gone with the
+// tiers they tuned (rotation-spec.md §3.3). ZONE_WEIGHT_BASE and
+// PRIVATE_PAY_BUMP_SHARE arrived with the rotation.
 
 module.exports = {
   // Target days between visits, by capacity level x relationship level.
@@ -25,75 +26,98 @@ module.exports = {
   FATIGUE_THRESHOLD: 4,
   FATIGUE_MULTIPLIER: 1.5,
 
-  // A verified/adjusted place jumps into the priority (rescue) tier once it's
-  // this many times past its own (possibly fatigue-stretched) cadence - real
-  // measured neglect overriding an exploration guess. Rescue is urgency-based
-  // only, never capacity-based (see schedulingEngine.js's rankKey).
-  NEGLECT_MULTIPLIER: 2,
+  // ROTATION (2026-09-04, rotation-spec.md §3.4). When no promise is due, a
+  // day's zone is the region with the most due work in it, where one due
+  // place is worth ZONE_WEIGHT_BASE / its cadence: at 90, a due Weekly place
+  // weighs 12.9, a due Every-3-weeks place 4.3, a due Quarterly place 1. The
+  // ratio between cadences is what matters, not the absolute number - a due
+  // Weekly place is worth about thirteen due Quarterly ones under any base.
+  ZONE_WEIGHT_BASE: 90,
+
+  // ROTATION (rotation-spec.md §3.7). A place whose trailing-year referrals
+  // are at least this share private pay (with at least
+  // MEASURED_MIN_REFERRAL_COUNT classified) moves up one capacity row in the
+  // ranker (schedulingEngine.js's bumpCapacityLevel). Quality changes how
+  // OFTEN we go; it never changes the capacity count itself.
+  PRIVATE_PAY_BUMP_SHARE: 0.5,
+
+  // FOCUS LISTS (focus-lists-spec.md §4). The cadence a place starts on when
+  // it is added to a rep's focus list, used while the entry's own
+  // cadence_days is null. Must be one of services/focusLists.js's
+  // FOCUS_CADENCE_CHOICES (7/14/21/30) - those are a code constant, not a
+  // tunable, so every label a rep sees is one they could have picked.
+  // 7 (Weekly) is Bede's call, 2026-12-10.
+  FOCUS_DEFAULT_CADENCE_DAYS: 7,
+
+  // The soft size of one rep's focus list. Above it the list warns; nothing
+  // is ever blocked (§0).
+  FOCUS_LIST_TARGET: 10,
 
   // Tunables for services/capacity.js (capacity-computation-spec.md). Single
   // scale across every category - see the spec's §4 for why per-category
   // thresholds were rejected.
-  // Retuned 2026-08-23 (was 6/16). Bede's call, against his own market: at a
-  // 16/month bar essentially nothing in this book ever reaches high, so the
-  // top row of CADENCE_DAYS would never apply to anything. Only places
-  // carrying a real NUMBER re-bucket when these move (2 of 263 at the time of
-  // the change) - CATEGORY_CAPACITY_SEED below assigns levels directly, so
-  // the ~99% of places still on the category guess are untouched by a
-  // threshold change. These bite later, as pre-qualification actually
-  // happens, which is why they were worth getting right before that data
-  // exists rather than after.
+  //
+  // RETUNED 2026-09-02 (was 4/11, and 6/16 before that). Bede's read on his
+  // own market, after two rounds of it being wrong in the same direction:
+  // "I largely overestimated the amount of referrals that would put a place
+  // into the high category." At 11/month nothing in homecare at this agency's
+  // size ever reaches high, so the top row of CADENCE_DAYS was unreachable by
+  // construction - the exact failure the 4/11 retune was supposed to fix and
+  // did not go far enough on.
+  //
+  // The scale now reads as three decisions rather than three numbers:
+  //
+  //   4+/month  -> high    target hard, build the relationship fast
+  //   1-3/month -> medium  keep visiting, do not over-invest
+  //   <1/month  -> low     refers genuinely but rarely (elder law, churches,
+  //                        funeral homes). Stored as 0 - see below.
+  //   never     -> not a level at all. places.refers_to_homecare = false,
+  //                excluded from the route planner (migration 20260902000000).
+  //
+  // WHY `low` IS NOW REACHED BY ZERO. monthly_referrals is an integer and the
+  // pre-qual form rounds to one, so "less than one a month" has no
+  // representation except 0. That is only safe because the qualification
+  // question is a SEPARATE field now: 0 + refers=true is the low tier, 0 +
+  // refers=false is out of the book. Before that split they were the same
+  // answer, which is why the old scale had no honest home for the ~221 places
+  // that refer a few times a year.
+  //
+  // NOTE that MEDIUM_MIN and HIGH_MIN now sit 3 apart on a 0-5 scale, so the
+  // old "keep every seed value at least 2 away from a boundary" rule is dead -
+  // there is no room for it. A one-digit threshold nudge from the Settings
+  // page CAN now re-level a whole tier of the book. That is the accepted cost
+  // of a scale that matches reality; the rating screen prints which bucket
+  // each choice lands in, computed live, so the coupling stays visible.
   CAPACITY_THRESHOLDS: {
-    MEDIUM_MIN: 4, // 0-3 => low
-    HIGH_MIN: 11, // 4-10 => medium, 11+ => high
+    MEDIUM_MIN: 1, // 0 => low ("less than one a month", when qualified)
+    HIGH_MIN: 4, // 1-3 => medium, 4+ => high
   },
 
-  // The four choices the place capacity rating screen offers, in
+  // The rate behind each choice on the place capacity rating screen, in
   // referrals/month - the human seed that stands in for a real pre-qual
-  // answer until one exists (see services/capacity.js's resolution ladder and
-  // migration 20260823000000, which backfilled these from the old
-  // tier/is_priority pair).
+  // answer until one exists (see services/capacity.js's resolution ladder).
   //
-  // Same unit as capacity_observations.monthly_referrals on purpose: a seed
-  // is a guess at exactly the quantity a pre-qual answer measures, which is
-  // what makes it legitimate to substitute one for the other.
+  // THREE VALUES, FOUR CHOICES. The screen offers major / average /
+  // occasional / never; only the first three are rates. `never` is not a
+  // number and deliberately has no entry here - it writes
+  // places.refers_to_homecare = false, because "they don't refer to homecare"
+  // answers a different question than "how many." Giving it a value would
+  // have put it back on the same integer scale as `occasional` (both 0) and
+  // re-created exactly the collapse migration 20260902000000 exists to undo.
   //
-  // Every value deliberately sits at least 2 away from a CAPACITY_THRESHOLDS
-  // boundary. Both thresholds are independently editable from the Settings
-  // page with no cross-validation against these numbers, so a value sitting
-  // ON a boundary would let a one-digit threshold tweak silently re-level a
-  // whole tier of the book. The rating screen shows which bucket each choice
-  // currently lands in, computed live from the thresholds, so the coupling
-  // stays visible rather than silent.
+  // Renamed from major/strong/steady/occasional 2026-09-02. Bede's wording,
+  // and the names are more conservative on purpose: the old set had two
+  // choices ("strong", "steady") that both sounded like praise and between
+  // them held 97 of 268 places, which is how the middle of the book inflated.
   //
-  // `major` and `strong` both resolve to high at the shipped thresholds, and
-  // that is intended: capacity has three levels, so any four-choice scale
-  // collapses somewhere, and the gap between "great account" and "best
-  // account" matters less for cadence than the gap between "occasional" and
-  // "steady." The distinction survives as places.priority_score, which is the
-  // EXPLORATION tier's tie-break within a capacity level.
+  // Remapped values, not just renamed - see migration 20260902010000 for the
+  // old -> new table and the live distribution it produces (high 21, medium
+  // 26, low 221).
   CAPACITY_SEED_VALUES: {
-    major: 15,
-    strong: 13,
-    steady: 7,
-    occasional: 1,
+    major: 5,
+    average: 2,
+    occasional: 0,
   },
-
-  // How many all-star places the book is meant to hold (see migration
-  // 20260824000000 and schedulingEngine.js's bumpCapacityLevel). An all-star
-  // is one of the handful of places that matter most. It exists because
-  // capacity is a pure count and cannot see the low-volume, high-value source
-  // - but it is not restricted to those: an already-high-capacity all-star is
-  // a normal, expected case where the bump simply has nothing left to give.
-  //
-  // This is a SOFT target, deliberately (Bede's call). Nothing refuses to
-  // set the 26th; the UI shows the live count against this number and warns
-  // past it. The number is the point, not the enforcement: a flag with no
-  // sense of scarcity drifts until it means nothing, which is exactly how the
-  // ⭐ Priority flag this replaced died. 25 comes from Bede's own read on
-  // homecare - you need ~20 genuine all-star sources and the rest are
-  // ordinary.
-  ALL_STAR_TARGET: 25,
 
   // Our own referral throughput only counts as a measured floor once there's
   // enough of it to not be noise - small counts over a short window are
@@ -123,13 +147,29 @@ module.exports = {
   // not just the spec's illustrative examples (which used category names -
   // 'SNF/Rehab', 'ALF', 'Legal and Trust' - that don't match this app's
   // actual, messier category strings).
+  // RETUNED 2026-09-02, alongside the threshold/seed-value rescale above.
+  // Bede's call, checked against what this book's categories have actually
+  // produced (46 of 75 lifetime referrals came from 3 Community Partners; 6
+  // total came from every hospital/rehab/PT/senior-living place combined) -
+  // hospitals, senior living, and PT dropped from `high` to `medium`. Rehab
+  // and Senior Advisors stay `high`: Bede's explicit call to keep them there
+  // despite the same thin evidence, so they are not a hedge that quietly
+  // reverts on the next pass - a real judgment, just not one this table's
+  // own numbers argue for on their own.
+  //
+  // INERT FOR EVERY EXISTING PLACE. All 268 places on file already carry an
+  // explicit places.capacity_seed (from the 20260823000000 backfill or a
+  // rating since), which supersedes this table outright in the resolution
+  // ladder - see computeCapacityPure. This only seeds a place that has NEVER
+  // been rated and has no measured referral floor: a brand-new hospital
+  // added tomorrow, not any hospital already in the book.
   CATEGORY_CAPACITY_SEED: [
-    [/hospital/i, 'high'],
     [/rehab/i, 'high'],
-    [/physical therapy/i, 'high'],
-    [/senior living|assisted living|independent living|memory care/i, 'high'],
     [/senior advisor/i, 'high'],
     [/case manager/i, 'high'],
+    [/hospital/i, 'medium'],
+    [/physical therapy/i, 'medium'],
+    [/senior living|assisted living|independent living|memory care/i, 'medium'],
     [/hospice/i, 'medium'],
     [/physician|concierge doc|medical/i, 'medium'],
     [/pharmac/i, 'medium'],
@@ -143,11 +183,4 @@ module.exports = {
   ],
   CATEGORY_CAPACITY_SEED_DEFAULT: 'low', // spec §6.5's explicit DEFAULT - deliberately more conservative than the migration's 'medium' fallback, since this now governs live ranking, not a one-time backfill guess
 
-  // EXPLORATION tier starvation guard (spec §8.2, step 7). Every
-  // EXPLORATION_AGING_DAYS a place spends waiting (see
-  // places.exploration_eligible_since) pulls its explorationRank down by 1,
-  // so a low-capacity/never-verified place doesn't sit at the bottom of the
-  // tier forever - it eventually climbs to rank 0 on wait time alone. Single
-  // named tuning knob per the spec, ship as specced.
-  EXPLORATION_AGING_DAYS: 90,
 };

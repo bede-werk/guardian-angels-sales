@@ -40,13 +40,30 @@ function normalizeCategory(raw) {
 // it used to default to 3. That default is exactly how 147 places came to
 // assert a judgment nobody had made; an unrated place falls through to the
 // category guess instead, which is the honest answer.
+//
+// UPDATED 2026-09-02 for the retuned rating scale (config/scheduling.js).
+// CAPACITY_SEED_VALUES lost `strong` and `steady` when it went from four
+// choices to three (major/average/occasional) - this function used to read
+// both. The mapping below is not a new judgment call, it's the SAME one
+// migration 20260902010000 already made for the 268 places on file, applied
+// here so a fresh `npm run seed` produces an identically-seeded book instead
+// of throwing on undefined:
+//
+//   tier 1 + priority -> major       (old: major,   15 -> new: major,   5)
+//   tier 1             -> average     (old: strong,  13 -> new: average, 2)
+//   tier 2             -> occasional  (old: steady,   7 -> new: occasional, 0)
+//   tier 3             -> occasional  (old: occasional, 1 -> new: occasional, 0)
+//
+// Tiers 2 and 3 collapse onto the same choice because the scale itself has
+// one fewer rung now - see that migration's header for why the squeeze was
+// put at the bottom, where it costs least.
 function parseCapacitySeed(tierRaw, priorityRaw, seedValues) {
   const m = String(tierRaw || '').match(/(\d)/);
   if (!m) return null;
   const tier = parseInt(m[1], 10);
   const isPriority = /priority/i.test(String(priorityRaw || ''));
-  if (tier === 1) return isPriority ? seedValues.major : seedValues.strong;
-  if (tier === 2) return seedValues.steady;
+  if (tier === 1) return isPriority ? seedValues.major : seedValues.average;
+  if (tier === 2) return seedValues.occasional;
   if (tier === 3) return seedValues.occasional;
   return null; // a tier outside 1-3 has no honest translation
 }
@@ -134,14 +151,11 @@ async function importPlaces(file) {
         await trx('places').where({ id: existing.id }).update(p);
         updated += 1;
       } else {
-        // A brand-new place is eligible for EXPLORATION immediately - same
-        // stamp POST /api/places writes (routes/places.js). Only on INSERT:
-        // an existing row may already carry a real eligible_since (e.g. a
-        // future date from a capacity observation) that a re-import must not
-        // clobber. Without this, every seeded place has it NULL and the route
-        // planner's daysSince(exploration_eligible_since) throws on first
-        // generate - see services/schedulingEngine.js.
-        await trx('places').insert({ ...p, exploration_eligible_since: orgToday() });
+        // created_at (defaulted by the schema) is what the rotation anchors
+        // a never-visited place on - see schedulingEngine.js's standing() -
+        // so an imported place comes due on its own cadence from the day it
+        // lands, with nothing extra to stamp.
+        await trx('places').insert(p);
         inserted += 1;
       }
     }

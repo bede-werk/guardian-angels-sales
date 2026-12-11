@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, formatDate, crossRepFloorWarningText, manualPlanNote, VISIT_TYPE_LABELS } from '../api';
 import { useTunables } from '../hooks/useTunables';
 import { getCurrentPosition } from '../geolocation';
-import { CapacityChip, CategoryChip } from './ui/Chip';
+import { CapacityChip, CategoryChip, DueChip } from './ui/Chip';
+import { whyLine, whatLine } from '../rotation';
 import Button from './ui/Button';
 import PlacePicker from './ui/PlacePicker';
 import AddressAutocomplete from './ui/AddressAutocomplete';
@@ -871,12 +872,25 @@ function DraftDay({ day, draftId, onDayUpdated, onError, reload, onDayCommitted,
                   <div className="main">
                     <div className="tag-list" style={{ alignItems: 'center' }}>
                       <div className="name">{stop.place_name}</div>
+                      {stop.explain?.allStar && <span title="All-star: one of our prized places">⭐</span>}
+                      <DueChip band={stop.explain?.band} />
                       <CategoryChip category={stop.category} />
                       <CapacityChip level={stop.capacity_level} />
                     </div>
                     <div className="meta">
                       {stop.address ? `${stop.address}, ` : ''}{stop.city} {stop.zip}
                     </div>
+                    {/* Why this stop is on the day, and what to do there
+                        (rotation-spec.md §3.9, copy in rotation.js). The
+                        promise note rides on the commitment badge below, so
+                        the what-line only repeats it when there is no badge
+                        to carry it. */}
+                    {stop.explain && (
+                      <>
+                        <div className="rotation-why">{whyLine(stop.explain)}</div>
+                        <div className="rotation-what">{whatLine(stop.explain, { commitmentNote: stop.commitment?.note })}</div>
+                      </>
+                    )}
                     {/* Informational only - doesn't block reorder/remove/commit,
                         just flags that a real visit already happened today for
                         this place (routes/scheduleDraft.js's alreadyVisitedTodayPlaceIds).
@@ -1086,8 +1100,13 @@ function DraftDay({ day, draftId, onDayUpdated, onError, reload, onDayCommitted,
                   style={{ alignItems: 'center', justifyContent: 'space-between', border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)', padding: '6px 10px' }}
                 >
                   <div>
-                    <strong>{s.name}</strong>
+                    <div className="tag-list" style={{ alignItems: 'center', gap: 6 }}>
+                      <strong>{s.name}</strong>
+                      {s.explain?.allStar && <span title="All-star: one of our prized places">⭐</span>}
+                      <DueChip band={s.explain?.band} />
+                    </div>
                     <div className="tiny muted">{s.category ? `${s.category} · ` : ''}{s.city}{s.region ? ` · ${s.region}` : ''}</div>
+                    {s.explain && <div className="rotation-why">{whyLine(s.explain)}</div>}
                     {s.crossRepFloorWarning && (
                       <div
                         className="tiny"

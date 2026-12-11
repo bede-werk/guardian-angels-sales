@@ -86,9 +86,8 @@ export const api = {
     return request(`/places/check-duplicate${q ? `?${q}` : ''}`);
   },
   // Bulk capacity rating (the "Rate capacity" screen). entries:
-  // [{ place_id, seed?, is_all_star? }] - a null seed clears that place's
-  // rating; an omitted key leaves that field alone, so a place can be starred
-  // without re-stamping its rating date.
+  // [{ place_id, seed?, refers_to_homecare? }] - a null seed clears that
+  // place's rating; an omitted key leaves that field alone.
   rateCapacity: (entries) => request('/places/rate-capacity', { method: 'POST', body: entries }),
   createPlace: (body) => request('/places', { method: 'POST', body }),
   updatePlace: (id, body) => request(`/places/${id}`, { method: 'PATCH', body }),
@@ -274,6 +273,17 @@ export const api = {
     requeueFailed: () => request('/settings/distance-cache/requeue', { method: 'POST' }),
   },
 
+  // Focus lists - server/src/routes/focus.js (focus-lists-spec.md §5). Any
+  // rep may read or edit any rep's list.
+  focus: {
+    list: (userId) => request(`/focus${userId ? `?user_id=${userId}` : ''}`),
+    // { place_id, user_id?, move? } - move: true takes it off another rep's list.
+    add: (body) => request('/focus', { method: 'POST', body }),
+    setCadence: (entryId, cadenceDays) => request(`/focus/${entryId}`, { method: 'PATCH', body: { cadence_days: cadenceDays } }),
+    remove: (entryId) => request(`/focus/${entryId}`, { method: 'DELETE' }),
+    forPlace: (placeId) => request(`/focus/place/${placeId}`), // { focus: { entry_id, user_id, user_name, cadence_days } | null }
+  },
+
   // Team members - server/src/routes/users.js
   users: {
     list: () => request('/users'),
@@ -377,6 +387,15 @@ export const RELATIONSHIP_LABELS = {
 };
 
 // Display labels for a computed capacity level (services/capacity.js).
+// Referral payer sources, in value order (rotation-spec.md §3.7). The keys
+// are what the server stores and validates; server/src/config/referrals.js
+// is the source of truth and GET /api/referrals/classes serves the same list.
+export const REFERRAL_CLASS_LABELS = {
+  private_pay: 'Private pay',
+  va: 'VA',
+  medicaid_waiver: 'Medicaid waiver',
+};
+
 export const CAPACITY_LABELS = {
   high: 'High',
   medium: 'Medium',
@@ -387,44 +406,64 @@ export const CAPACITY_LABELS = {
 // shown (biggest first). The KEYS are the durable identity; the numbers each
 // one is worth live in server config/scheduling.js's CAPACITY_SEED_VALUES and
 // are Settings-editable, which is exactly why nothing here hardcodes them.
+//
+// Renamed and re-spaced 2026-09-02 (was major/strong/steady/occasional). The
+// old set had two choices that both read as praise and between them held 97
+// of 268 places, which is how the middle of the book inflated; these are
+// deliberately more conservative words for the same shelf.
 export const CAPACITY_RATING_LABELS = {
   major: 'Major',
-  strong: 'Strong',
-  steady: 'Steady',
+  average: 'Average',
   occasional: 'Occasional',
+  never: 'Never',
 };
 
-export const CAPACITY_RATING_KEYS = ['major', 'strong', 'steady', 'occasional'];
+// THE THREE THAT ARE RATES. `never` is not on this list on purpose - it has
+// no entry in CAPACITY_SEED_VALUES because it is not a number of referrals
+// per month, it is an answer to a different question ("do they refer to
+// homecare at all?"). Anything reading or writing a seed VALUE iterates this;
+// anything rendering the screen iterates CAPACITY_RATING_KEYS below.
+export const CAPACITY_RATE_KEYS = ['major', 'average', 'occasional'];
+
+export const CAPACITY_RATING_KEYS = [...CAPACITY_RATE_KEYS, 'never'];
 
 // One-line description of what each rating means, shown under its label on
 // the rating screen. Phrased as what the rep OBSERVES, not as a number - the
 // number is the implementation, the observation is the question being asked.
 export const CAPACITY_RATING_HINTS = {
   major: 'One of my biggest sources. I would protect this one above almost anything.',
-  strong: 'Sends real, regular business without being one of the very top accounts.',
-  steady: 'Good for business on a predictable but modest basis.',
-  occasional: 'Something once in a while, or no reason to expect much yet.',
+  average: 'Sends business regularly, but is not one of the places I build the week around.',
+  occasional: 'Refers, but less than once a month - a few a year.',
+  never: 'Does not refer to homecare at all. Drops out of the route planner.',
 };
 
-// Which rating a stored capacity_seed corresponds to, given the CURRENT
-// values from the server (settings.values()). Returns null when the stored
-// number matches no current choice - which is a real state, not an error: the
-// four values are Settings-editable, so retuning one strands every place
-// rated at the old number until it's rated again. Callers should render that
-// as "needs re-rating" rather than as a missing value.
-// Pulls the four rating values out of a useTunables() map into the
-// { major, strong, steady, occasional } shape capacityRatingKey wants. The
-// hook returns one flat key per setting, so without this every caller
-// rebuilds the same four-line object.
+// Pulls the RATE values out of a useTunables() map into the { major, average,
+// occasional } shape capacityRatingKey wants. The hook returns one flat key
+// per setting, so without this every caller rebuilds the same object.
 export function capacitySeedChoices(tunables) {
-  return Object.fromEntries(CAPACITY_RATING_KEYS.map((k) => [k, tunables[`scheduling.CAPACITY_SEED_VALUES.${k}`]]));
+  return Object.fromEntries(CAPACITY_RATE_KEYS.map((k) => [k, tunables[`scheduling.CAPACITY_SEED_VALUES.${k}`]]));
 }
 
-export function capacityRatingKey(seed, seedValues) {
+// Which rating a place currently carries, given the CURRENT values from the
+// server (settings.values()).
+//
+// `refersToHomecare === false` short-circuits to 'never' BEFORE the number is
+// consulted, and that ordering is the whole point: `never` and `occasional`
+// both store a seed of 0, so the number alone cannot tell them apart. Reading
+// the seed first would render every disqualified place as "Occasional".
+//
+// Returns null when the stored number matches no current choice - a real
+// state, not an error: the rate values are Settings-editable, so retuning one
+// strands every place rated at the old number until it is rated again.
+// Callers should render that as "needs re-rating" rather than a missing value.
+export function capacityRatingKey(seed, seedValues, refersToHomecare = null) {
+  if (refersToHomecare === false) return 'never';
   if (seed == null || !seedValues) return null;
-  const hit = CAPACITY_RATING_KEYS.find((k) => seedValues[k] === seed);
+  const hit = CAPACITY_RATE_KEYS.find((k) => seedValues[k] === seed);
   return hit || null;
 }
+
+
 
 
 // Display labels for a draft stop's visit type (server/src/config/visitTypes.js's VISIT_TYPES).

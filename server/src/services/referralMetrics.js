@@ -113,8 +113,80 @@ function summarizeReferralDates(dates, now = new Date()) {
   };
 }
 
+// --- Payer mix (rotation-spec.md §3.7) ---------------------------------
+//
+// Over the trailing PAYER_MIX_WINDOW_DAYS (365 - the measured capacity
+// floor's window, so the mix and the floor describe the same year): how
+// many referrals of each class, how many carried no class at all, the
+// private-pay share of the CLASSIFIED ones (null when nothing is
+// classified), and a weighted value using config/referrals.js's
+// CLASS_WEIGHT. Computed live, nothing stored, same as everything else here.
+const PAYER_MIX_WINDOW_DAYS = 365;
+
+function emptyPayerMix() {
+  const counts = {};
+  for (const key of Object.keys(cfg.REFERRAL_CLASSES)) counts[key] = 0;
+  return { ...counts, unclassified: 0, total: 0, classified: 0, private_share: null, value: 0 };
+}
+
+function rowsToPayerMixMap(rows, keyField) {
+  const byKey = {};
+  for (const r of rows) {
+    const mix = byKey[r[keyField]] || (byKey[r[keyField]] = emptyPayerMix());
+    const cls = r.class && cfg.REFERRAL_CLASSES[r.class] ? r.class : null;
+    const n = Number(r.n);
+    if (cls) mix[cls] += n; else mix.unclassified += n;
+    mix.total += n;
+  }
+  for (const mix of Object.values(byKey)) {
+    mix.classified = mix.total - mix.unclassified;
+    mix.private_share = mix.classified > 0 ? mix.private_pay / mix.classified : null;
+    mix.value = Object.keys(cfg.REFERRAL_CLASSES).reduce((sum, key) => sum + mix[key] * (cfg.CLASS_WEIGHT[key] ?? 0), 0);
+  }
+  return byKey;
+}
+
+function payerMixWindowStart(asOf) {
+  const [y, m, d] = asOf.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d) - PAYER_MIX_WINDOW_DAYS * 86400000).toISOString().slice(0, 10);
+}
+
+// place_id -> payer mix, by the referral's own place snapshot (r.place_id)
+// - the same attribution the measured capacity floor uses, not the current
+// roster's. asOf is 'YYYY-MM-DD'.
+async function payerMixByPlaceId(knex, placeIds, asOf) {
+  if (!placeIds.length) return {};
+  const rows = await knex('referrals')
+    .whereIn('place_id', placeIds)
+    .where('referral_date', '>', payerMixWindowStart(asOf))
+    .where('referral_date', '<=', asOf)
+    .groupBy('place_id', 'class')
+    .select('place_id', 'class', knex.raw('COUNT(*) as n'));
+  return rowsToPayerMixMap(rows, 'place_id');
+}
+
+async function payerMixByPersonId(knex, personIds, asOf) {
+  if (!personIds.length) return {};
+  const rows = await knex('referrals')
+    .whereIn('person_id', personIds)
+    .where('referral_date', '>', payerMixWindowStart(asOf))
+    .where('referral_date', '<=', asOf)
+    .groupBy('person_id', 'class')
+    .select('person_id', 'class', knex.raw('COUNT(*) as n'));
+  return rowsToPayerMixMap(rows, 'person_id');
+}
+
+function payerMixFor(byKey, id) {
+  return byKey[id] || emptyPayerMix();
+}
+
 module.exports = {
   EMPTY_METRICS,
+  PAYER_MIX_WINDOW_DAYS,
+  emptyPayerMix,
+  payerMixByPlaceId,
+  payerMixByPersonId,
+  payerMixFor,
   recentWindowCutoff,
   referralMetricsByPersonId,
   referralMetricsByPlaceId,

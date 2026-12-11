@@ -51,8 +51,9 @@ export default function PlaceModal({ place, categories = [], onClose, onSaved, o
     // referrals/month number on save. '' means unrated, which is a real
     // answer - the place falls back to the category guess - and is the
     // default for a new place rather than assuming the lowest rating.
-    capacity_rating: capacityRatingKey(place?.capacity_seed, seedChoices) || '',
+    capacity_rating: capacityRatingKey(place?.capacity_seed, seedChoices, place?.refers_to_homecare) || '',
     is_all_star: !!place?.is_all_star,
+    is_internal: !!place?.is_internal,
     address: place?.address || '',
     city: place?.city || '',
     state: place?.state || 'NE',
@@ -86,7 +87,18 @@ export default function PlaceModal({ place, categories = [], onClose, onSaved, o
   // can't leave a stale number sitting in the form.
   function toPayload(extra = {}) {
     const { capacity_rating, ...rest } = form;
-    return { ...rest, capacity_seed: capacity_rating ? seedChoices[capacity_rating] : null, ...extra };
+    // The rating is one choice that writes TWO columns, and they always move
+    // together. `never` is not a rate - it has no entry in seedChoices - so it
+    // carries the `occasional` number (the place really does send ~0/month)
+    // and sets refers_to_homecare false; every other choice clears that flag
+    // back to null, which is what makes a mistaken `never` fixable here.
+    const isNever = capacity_rating === 'never';
+    return {
+      ...rest,
+      capacity_seed: capacity_rating ? (isNever ? seedChoices.occasional ?? 0 : seedChoices[capacity_rating]) : null,
+      refers_to_homecare: isNever ? false : null,
+      ...extra,
+    };
   }
 
   // One save attempt against the API. Returns 'ok' or 'failed' ('error' is
@@ -205,10 +217,9 @@ export default function PlaceModal({ place, categories = [], onClose, onSaved, o
               : 'Your best guess at how much business this place could send, to anyone.'}
           </p>
 
-          {/* No count shown here on purpose - this form edits ONE place and
-              has no view of the book. The scarcity counter lives on the Rate
-              capacity screen, which is where all-stars are actually managed
-              against each other. */}
+          {/* focus-lists-spec.md §3.5/§7. Display only - it does not change
+              how often the place is visited - so there is no count or target
+              to show beside it. */}
           <label className="tiny" htmlFor={`${uid}-all-star`} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <input
               id={`${uid}-all-star`}
@@ -217,7 +228,20 @@ export default function PlaceModal({ place, categories = [], onClose, onSaved, o
               checked={form.is_all_star}
               onChange={() => setForm((f) => ({ ...f, is_all_star: !f.is_all_star }))}
             />
-            ★ All-star (one of the places that matters most)
+            ⭐ All-star · One of our prized places.
+          </label>
+
+          {/* rotation-spec.md §3.8. Not a judgment about the place, so it
+              sits apart from the rating fields: it says "this is us". */}
+          <label className="tiny" htmlFor={`${uid}-internal`} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <input
+              id={`${uid}-internal`}
+              type="checkbox"
+              style={{ width: 'auto' }}
+              checked={form.is_internal}
+              onChange={() => setForm((f) => ({ ...f, is_internal: !f.is_internal }))}
+            />
+            Our own office. Never proposed, never scored.
           </label>
 
           <div>

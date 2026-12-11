@@ -7,9 +7,12 @@ const {
   eligibility,
   rankKey,
   rankCandidates,
-  explorationRank,
   compareRankKeys,
   bumpCapacityLevel,
+  effectiveCadenceDays,
+  cadenceLabel,
+  standing,
+  explain,
 } = require('./schedulingEngine');
 
 const TODAY = '2026-07-10';
@@ -23,16 +26,11 @@ function place(overrides = {}) {
     relationship_level: 'weak',
     do_not_visit: false,
     snooze_until: null,
-    // The EXPLORATION tie-break reads this (was priority_score until
-    // 2026-08-23 - see rankKey). Defaulted to null, the "unrated" case, so a
-    // fixture that doesn't care about the tie-break isn't quietly asserting
-    // a rating nobody gave it.
     capacity_seed: null,
-    // Step 7: EXPLORATION tier ordering reads this directly (no created_at
-    // fallback - see the migration that added it). Defaulted to TODAY here
-    // (daysWaiting = 0, the aging guard's own inert case) so every existing
-    // fixture that doesn't care about aging stays meaningful unchanged.
-    exploration_eligible_since: TODAY,
+    // No created_at by default: a never-visited fixture then anchors on
+    // TODAY (standing() - "just entered the book"), which is FILL with
+    // dueIn = its full cadence. Tests about never-visited-and-DUE places set
+    // created_at explicitly.
     ...overrides,
   };
 }
@@ -69,111 +67,148 @@ const eligibilityF = ({ place: p, ...rest }) => eligibility({ place: p, ...fixtu
 const rankCandidatesF = (candidates, opts) =>
   rankCandidates(candidates.map((c) => ({ ...fixtureArgs(c.place), ...c })), opts);
 
-describe('the all-star axis - bumpCapacityLevel', () => {
-  test('bumps one row, and only when the flag is set', () => {
-    assert.equal(bumpCapacityLevel('low', true), 'medium');
-    assert.equal(bumpCapacityLevel('medium', true), 'high');
-    assert.equal(bumpCapacityLevel('low', false), 'low');
-    assert.equal(bumpCapacityLevel('medium', false), 'medium');
+// focus-lists-spec.md test 1, the bump part (Phase 1). The focus-cadence
+// parts of test 1 land with the ranker in Phase 3.
+describe('the bump - bumpCapacityLevel', () => {
+  test('private-pay producer bumps one row', () => {
+    assert.equal(bumpCapacityLevel('low', { privatePay: true }), 'medium');
+    assert.equal(bumpCapacityLevel('medium', { privatePay: true }), 'high');
+    assert.equal(bumpCapacityLevel('low', { privatePay: false }), 'low');
+    assert.equal(bumpCapacityLevel('medium', {}), 'medium');
+    assert.equal(bumpCapacityLevel('medium'), 'medium');
+  });
+
+  // The Key-account bump is gone (focus-lists-spec.md §3.5). A caller still
+  // passing the old input gets no lift rather than an error, and the old
+  // bare-boolean form no longer means anything either.
+  test('the removed key-account input is ignored', () => {
+    assert.equal(bumpCapacityLevel('low', { keyAccount: true }), 'low');
+    assert.equal(bumpCapacityLevel('medium', { keyAccount: true }), 'medium');
+    assert.equal(bumpCapacityLevel('low', { keyAccount: true, privatePay: true }), 'medium', 'only the private-pay row, not two');
+    assert.equal(bumpCapacityLevel('low', true), 'low');
   });
 
   // Not a missed case: there's no row above high, and a place already on the
-  // tightest cadence never needed rescuing from its own volume.
+  // tightest cadence never needed lifting.
   test('high is a ceiling, not a wrap-around', () => {
-    assert.equal(bumpCapacityLevel('high', true), 'high');
+    assert.equal(bumpCapacityLevel('high', { privatePay: true }), 'high');
   });
 
   test('an unrecognized level passes through untouched rather than throwing', () => {
-    assert.equal(bumpCapacityLevel(null, true), null);
-    assert.equal(bumpCapacityLevel(undefined, true), undefined);
-  });
-
-  // The case the axis exists for: a place that sends little but sends gold.
-  // Low + weak is a 90-day cadence; all-star moves it onto the medium row (21).
-  test('an all-star low-capacity place gets a shorter cadence, so more urgency for the same wait', () => {
-    const args = { lastVisitDate: daysAgo(45), recentCompletedCount: 0, capacityLevel: 'low', relationshipLevel: 'weak', today: TODAY, config };
-    const ordinary = urgencyF({ place: place({ is_all_star: false }), ...args });
-    const allStar = urgencyF({ place: place({ is_all_star: true }), ...args });
-
-    assert.equal(ordinary, 45 / 90);
-    assert.equal(allStar, 45 / 21);
-    assert.ok(allStar > ordinary, 'the all-star must come up sooner for the identical wait');
-  });
-
-  test('an all-star HIGH-capacity place is unaffected - already on the tightest row', () => {
-    const args = { lastVisitDate: daysAgo(10), recentCompletedCount: 0, capacityLevel: 'high', relationshipLevel: 'weak', today: TODAY, config };
-    assert.equal(
-      urgencyF({ place: place({ is_all_star: true }), ...args }),
-      urgencyF({ place: place({ is_all_star: false }), ...args })
-    );
-  });
-
-  // The half that may matter more: this tier's front picks a whole day's zone,
-  // so an unqualified all-star should be first in line to go learn about.
-  test('an all-star sorts ahead in EXPLORATION of an identical non-all-star', () => {
-    // Both genuinely 'low'. The all-star is created SECOND so it holds the
-    // HIGHER place.id - the final tiebreak favours the lower id, so if the
-    // all-star still wins it can only be the bump (low -> medium) doing it,
-    // not an accident of insertion order.
-    const ordinary = place({ capacity_status: 'estimated', capacity_level: 'low', is_all_star: false });
-    const allStar = place({ capacity_status: 'estimated', capacity_level: 'low', is_all_star: true });
-    assert.ok(allStar.id > ordinary.id, 'the id tiebreak must be working against the all-star for this test to prove anything');
-
-    const ranked = rankCandidatesF(
-      [
-        { place: ordinary, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null },
-        { place: allStar, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null },
-      ],
-      { today: TODAY, config }
-    );
-    assert.equal(ranked[0].place, allStar, 'the all-star bumps to medium and outranks the plain low place');
-  });
-
-  // The flip side, and the honest limit of a one-row bump: it cannot make a
-  // low-capacity all-star outrank a genuinely high-capacity place. Intended -
-  // one row of lift, not a jump to the front.
-  test('a bump is one row, so it does not leapfrog a genuinely high-capacity place', () => {
-    const high = place({ capacity_status: 'estimated', capacity_level: 'high', is_all_star: false });
-    const allStar = place({ capacity_status: 'estimated', capacity_level: 'low', is_all_star: true });
-
-    const ranked = rankCandidatesF(
-      [
-        { place: allStar, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null },
-        { place: high, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null },
-      ],
-      { today: TODAY, config }
-    );
-    assert.equal(ranked[0].place, high);
-  });
-
-  // Guards the separation of concerns: the bump lives in the ranker, so
-  // capacity keeps reporting honest volume to every UI that reads it.
-  test('the bump never leaks into the reported capacity level', () => {
-    const p = place({ capacity_level: 'low', is_all_star: true });
-    assert.equal(p.capacity_level, 'low');
+    assert.equal(bumpCapacityLevel(null, { privatePay: true }), null);
+    assert.equal(bumpCapacityLevel(undefined, { privatePay: true }), undefined);
   });
 });
 
-describe('urgency() / never-visited', () => {
-  test('never-visited + verified lands in the endangered (rescue) tier, not maintenance', () => {
-    const neverVisited = place({ capacity_status: 'verified', capacity_level: 'low', relationship_level: 'weak' });
-    const merelyOverdue = place({ capacity_status: 'verified', capacity_level: 'medium', relationship_level: 'weak' }); // cadence 21
+describe('effectiveCadenceDays - no key-account bump (focus-lists-spec.md test 1, bump part)', () => {
+  const base = { recentCompletedCount: 0, relationshipLevel: 'weak', config };
 
-    const keyNever = rankKeyF({ place: neverVisited, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null, today: TODAY, config });
-    const keyMerely = rankKeyF({ place: merelyOverdue, lastVisitDate: daysAgo(5), recentCompletedCount: 0, nextVisitDate: null, today: TODAY, config });
+  // Low + weak is 90 days. Under the old flag this read 21 (medium row).
+  test('an all-star place gets no cadence lift: all-star is display only', () => {
+    const plain = effectiveCadenceDays({ ...base, place: place(), capacityLevel: 'low' });
+    const allStar = effectiveCadenceDays({ ...base, place: place({ is_all_star: true }), capacityLevel: 'low' });
+    assert.equal(plain, 90);
+    assert.equal(allStar, 90);
+  });
 
-    assert.equal(urgencyF({ place: neverVisited, lastVisitDate: null, recentCompletedCount: 0, today: TODAY, config }), Infinity);
-    assert.equal(keyNever[0], TIERS.ENDANGERED);
-    assert.equal(keyMerely[0], TIERS.MAINTENANCE);
+  // Defence in depth: a row still carrying the pre-rename column (e.g. a
+  // stale fixture or a half-migrated DB) must not resurrect the bump.
+  test('a place still carrying the old is_key_account field gets no lift either', () => {
+    assert.equal(effectiveCadenceDays({ ...base, place: place({ is_key_account: true }), capacityLevel: 'low' }), 90);
+    assert.equal(effectiveCadenceDays({ ...base, place: place({ is_key_account: true }), capacityLevel: 'medium' }), 21);
+  });
 
+  // The measured case from §3.5: Cheney Ridge and Gateway Vista are medium
+  // capacity and move from Weekly (bumped to high) to Every 3 weeks.
+  test('a medium/weak former Key account reads Every 3 weeks, not Weekly', () => {
+    const cadence = effectiveCadenceDays({ ...base, place: place({ is_all_star: false }), capacityLevel: 'medium' });
+    assert.equal(cadence, 21);
+    assert.equal(cadenceLabel(cadence), 'Every 3 weeks');
+  });
+
+  test('private-pay bump unchanged: low -> medium row, and it stacks with nothing else', () => {
+    assert.equal(effectiveCadenceDays({ ...base, place: place(), capacityLevel: 'low', privatePayProducer: true }), 21);
+    assert.equal(effectiveCadenceDays({ ...base, place: place({ is_all_star: true }), capacityLevel: 'low', privatePayProducer: true }), 21);
+    assert.equal(effectiveCadenceDays({ ...base, place: place(), capacityLevel: 'medium', privatePayProducer: true }), 7);
+  });
+
+  test('fatigue still stretches a non-focus cadence', () => {
+    assert.equal(
+      effectiveCadenceDays({ ...base, place: place(), capacityLevel: 'medium', recentCompletedCount: config.FATIGUE_THRESHOLD }),
+      21 * config.FATIGUE_MULTIPLIER
+    );
+  });
+
+  test('urgency agrees: an all-star waits exactly as long as any other place', () => {
+    const args = { lastVisitDate: daysAgo(45), recentCompletedCount: 0, capacityLevel: 'low', relationshipLevel: 'weak', today: TODAY, config };
+    assert.equal(urgencyF({ place: place({ is_all_star: true }), ...args }), 45 / 90);
+    assert.equal(urgencyF({ place: place(), privatePayProducer: true, ...args }), 45 / 21);
+  });
+
+  test('an internal place is never ranked, all-star or not', () => {
     const ranked = rankCandidatesF(
-      [
-        { place: merelyOverdue, lastVisitDate: daysAgo(5), recentCompletedCount: 0, nextVisitDate: null },
-        { place: neverVisited, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null },
-      ],
+      [{ place: place({ is_internal: true, is_all_star: true, capacity_level: 'high' }), lastVisitDate: daysAgo(100), recentCompletedCount: 0, nextVisitDate: TODAY }],
       { today: TODAY, config }
     );
-    assert.equal(ranked[0].place, neverVisited);
+    assert.equal(ranked.length, 0);
+  });
+});
+
+describe('cadenceLabel - the tier name IS the cadence', () => {
+  test('boundaries', () => {
+    assert.equal(cadenceLabel(7), 'Weekly');
+    assert.equal(cadenceLabel(10), 'Every 10 days');
+    assert.equal(cadenceLabel(14), 'Every 2 weeks');
+    assert.equal(cadenceLabel(21), 'Every 3 weeks');
+    assert.equal(cadenceLabel(30), 'Monthly');
+    assert.equal(cadenceLabel(60), 'Every 2 months');
+    assert.equal(cadenceLabel(90), 'Quarterly');
+    assert.equal(cadenceLabel(91), 'Quarterly');
+    assert.equal(cadenceLabel(10.5), 'Every 2 weeks', 'a fatigue-stretched 7 labels as the stretched number');
+  });
+});
+
+describe('standing() - the anchor, the end of Infinity', () => {
+  test('a never-visited place anchors on created_at and gets a finite ratio', () => {
+    const p = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak', created_at: daysAgo(60) }); // cadence 7
+    const s = standing({ place: p, lastVisitDate: null, recentCompletedCount: 0, ...fixtureArgs(p), today: TODAY, config });
+    assert.equal(s.anchorKind, 'never');
+    assert.equal(s.anchor, daysAgo(60));
+    assert.equal(s.since, 60);
+    assert.equal(s.u, 60 / 7);
+    assert.equal(s.dueIn, 7 - 60);
+    assert.equal(s.label, 'Weekly');
+    assert.equal(urgencyF({ place: p, lastVisitDate: null, recentCompletedCount: 0, today: TODAY, config }), 60 / 7, 'urgency() is standing().u, never Infinity');
+  });
+
+  test('a visited place anchors on the last visit, whatever created_at says', () => {
+    const p = place({ capacity_status: 'verified', capacity_level: 'medium', relationship_level: 'weak', created_at: daysAgo(400) }); // cadence 21
+    const s = standing({ place: p, lastVisitDate: daysAgo(10), recentCompletedCount: 0, ...fixtureArgs(p), today: TODAY, config });
+    assert.equal(s.anchorKind, 'visit');
+    assert.equal(s.since, 10);
+    assert.equal(s.dueIn, 11);
+    assert.ok(s.u < 1);
+  });
+
+  test('a bare SQLite timestamp created_at is read as UTC, not local time', () => {
+    const p = place({ capacity_level: 'high', relationship_level: 'weak', created_at: `${daysAgo(3)} 23:59:00` });
+    const s = standing({ place: p, lastVisitDate: null, recentCompletedCount: 0, ...fixtureArgs(p), today: TODAY, config });
+    assert.equal(s.since, 3);
+  });
+
+  test('no created_at at all anchors on today - just entered the book, not due', () => {
+    const p = place({ capacity_level: 'high', relationship_level: 'weak' });
+    const s = standing({ place: p, lastVisitDate: null, recentCompletedCount: 0, ...fixtureArgs(p), today: TODAY, config });
+    assert.equal(s.since, 0);
+    assert.equal(s.u, 0);
+    assert.equal(s.dueIn, 7);
+  });
+
+  test('fatigue stretches the cadence and the label follows', () => {
+    const p = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak' });
+    const s = standing({ place: p, lastVisitDate: daysAgo(8), recentCompletedCount: config.FATIGUE_THRESHOLD, ...fixtureArgs(p), today: TODAY, config });
+    assert.equal(s.cadence, 7 * config.FATIGUE_MULTIPLIER);
+    assert.equal(s.label, cadenceLabel(7 * config.FATIGUE_MULTIPLIER));
   });
 });
 
@@ -239,6 +274,50 @@ describe('eligibility() guards', () => {
     assert.equal(eligibilityF({ place: snoozedToday, today: TODAY, lastVisitDate: null, lockedElsewhere: false, config }).eligible, false);
     assert.equal(eligibilityF({ place: snoozedFuture, today: TODAY, lastVisitDate: null, lockedElsewhere: false, config }).eligible, false);
     assert.equal(eligibilityF({ place: snoozedPast, today: TODAY, lastVisitDate: null, lockedElsewhere: false, config }).eligible, true);
+  });
+
+  // --- the not-qualified gate (2026-09-02) ---------------------------------
+  //
+  // capacityQualified === false means the place told us, or the rep rated,
+  // that it does not refer to homecare at all. Generator-only by
+  // construction: eligibility() is reached from scheduleGenerator's day
+  // builder and scheduleDraft's two candidate-selection paths and nowhere
+  // else, so manual planning and "Log a visit" are untouched.
+  test('not qualified: excluded from the generator', () => {
+    const p = place();
+    const result = eligibilityF({ place: p, today: TODAY, lastVisitDate: null, lockedElsewhere: false, capacityQualified: false, config });
+    assert.equal(result.eligible, false);
+    assert.equal(result.reason, 'not_qualified');
+  });
+
+  test('not qualified: null and true both stay eligible', () => {
+    const p = place();
+    // null is the case that matters - it means NOBODY HAS BEEN ASKED, which
+    // is every place in the book today. If this ever reads as ineligible the
+    // exploration tier has nothing left to propose and the planner goes dark.
+    assert.equal(eligibilityF({ place: p, today: TODAY, lastVisitDate: null, lockedElsewhere: false, capacityQualified: null, config }).eligible, true);
+    assert.equal(eligibilityF({ place: p, today: TODAY, lastVisitDate: null, lockedElsewhere: false, capacityQualified: true, config }).eligible, true);
+    // Omitted entirely - the parameter defaults to null, so an older caller
+    // that has not been taught to pass it cannot accidentally exclude anyone.
+    assert.equal(eligibilityF({ place: p, today: TODAY, lastVisitDate: null, lockedElsewhere: false, config }).eligible, true);
+  });
+
+  test('not qualified: a due commitment bypasses it', () => {
+    // Somebody explicitly asked us back on a date. A standing promise
+    // outranks a judgment about referral volume - same treatment the hard
+    // floor gets, and for the same reason. do_not_visit remains the tool for
+    // "drop them even so".
+    const p = place();
+    const result = eligibilityF({ place: p, today: TODAY, lastVisitDate: null, nextVisitDate: TODAY, lockedElsewhere: false, capacityQualified: false, config });
+    assert.equal(result.eligible, true);
+  });
+
+  test('not qualified: do_not_visit still reports first', () => {
+    // Precedence, not redundancy: both exclude, but the REASON is what the UI
+    // renders, and "you marked this do-not-visit" is the more actionable one.
+    const p = place({ do_not_visit: true });
+    const result = eligibilityF({ place: p, today: TODAY, lastVisitDate: null, lockedElsewhere: false, capacityQualified: false, config });
+    assert.equal(result.reason, 'do_not_visit');
   });
 
   test('do_not_visit always wins, regardless of everything else', () => {
@@ -357,13 +436,13 @@ describe('eligibility() guards', () => {
   });
 });
 
-describe('hard commitments jump the queue', () => {
+describe('promises jump the queue (band 0)', () => {
   test('a due next_visit_date outranks even an unverified high-capacity place', () => {
     const committed = place({ capacity_status: 'verified', capacity_level: 'low', relationship_level: 'weak' });
     const unverifiedHigh = place({ capacity_status: 'estimated', capacity_level: 'high' });
 
     const keyCommitted = rankKeyF({ place: committed, lastVisitDate: daysAgo(10), recentCompletedCount: 0, nextVisitDate: TODAY, today: TODAY, config });
-    assert.equal(keyCommitted[0], TIERS.COMMITMENT);
+    assert.equal(keyCommitted[0], TIERS.PROMISE);
 
     const ranked = rankCandidatesF(
       [
@@ -382,7 +461,7 @@ describe('hard commitments jump the queue', () => {
     assert.equal(result.eligible, true, 'a due commitment should override the hard floor, not get silently filtered out');
 
     const key = rankKeyF({ place: p, lastVisitDate: daysAgo(3), recentCompletedCount: 0, nextVisitDate: TODAY, today: TODAY, config });
-    assert.equal(key[0], TIERS.COMMITMENT, 'and it should land in the top (commitment) tier, not just survive eligibility');
+    assert.equal(key[0], TIERS.PROMISE, 'and it should land in the top (commitment) tier, not just survive eligibility');
   });
 
   test('do_not_visit still wins even over a due commitment', () => {
@@ -394,219 +473,63 @@ describe('hard commitments jump the queue', () => {
   });
 });
 
-describe('neglect threshold (endangered tier)', () => {
-  // capacity high + relationship strong -> cadence 14, so daysSince 21 = 1.5x, 28 = 2x, 42 = 3x.
-  function verifiedHighStrong() {
-    return place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'strong' });
-  }
+describe('bands - DUE beats FILL, and within DUE the shortest cadence wins', () => {
+  // created_at far enough back that every never-visited fixture is DUE.
+  const OLD = daysAgo(400);
 
-  test('below NEGLECT_MULTIPLIER stays in maintenance - exploration still wins', () => {
-    const p = verifiedHighStrong();
-    const key = rankKeyF({ place: p, lastVisitDate: daysAgo(21), recentCompletedCount: 0, nextVisitDate: null, today: TODAY, config });
-    assert.equal(key[0], TIERS.MAINTENANCE);
+  test('a due place always outranks a not-yet-due one, whatever their cadences', () => {
+    const dueQuarterly = place({ capacity_status: 'verified', capacity_level: 'low', relationship_level: 'weak' }); // 90
+    const notDueWeekly = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak' }); // 7
 
-    const unverified = place({ capacity_status: 'estimated', capacity_level: 'low' });
-    const ranked = rankCandidatesF(
-      [
-        { place: p, lastVisitDate: daysAgo(21), recentCompletedCount: 0, nextVisitDate: null },
-        { place: unverified, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null },
-      ],
-      { today: TODAY, config }
-    );
-    assert.equal(ranked[0].place, unverified);
-  });
-
-  test('at and beyond NEGLECT_MULTIPLIER jumps into the endangered tier', () => {
-    const atThreshold = verifiedHighStrong();
-    const beyondThreshold = verifiedHighStrong();
-
-    assert.equal(rankKeyF({ place: atThreshold, lastVisitDate: daysAgo(28), recentCompletedCount: 0, nextVisitDate: null, today: TODAY, config })[0], TIERS.ENDANGERED);
-    assert.equal(rankKeyF({ place: beyondThreshold, lastVisitDate: daysAgo(42), recentCompletedCount: 0, nextVisitDate: null, today: TODAY, config })[0], TIERS.ENDANGERED);
-
-    const unverified = place({ capacity_status: 'estimated', capacity_level: 'high' });
-    const ranked = rankCandidatesF(
-      [
-        { place: unverified, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null },
-        { place: atThreshold, lastVisitDate: daysAgo(28), recentCompletedCount: 0, nextVisitDate: null },
-      ],
-      { today: TODAY, config }
-    );
-    assert.equal(ranked[0].place, atThreshold, 'endangered tier should outrank exploration once neglect threshold is met');
-  });
-
-  test('rescue is urgency-based, not capacity-based', () => {
-    // Low-capacity, 2x overdue -> should still jump the endangered tier.
-    const lowCapacityNeglected = place({ capacity_status: 'verified', capacity_level: 'low', relationship_level: 'weak' }); // cadence 90
-    const keyLow = rankKeyF({ place: lowCapacityNeglected, lastVisitDate: daysAgo(180), recentCompletedCount: 0, nextVisitDate: null, today: TODAY, config });
-    assert.equal(keyLow[0], TIERS.ENDANGERED, 'a low-capacity place should still be rescued once genuinely neglected');
-
-    // High-capacity, only mildly overdue -> must NOT jump (capacity does not buy a pass into rescue).
-    const highCapacityMild = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak' }); // cadence 7
-    const keyHigh = rankKeyF({ place: highCapacityMild, lastVisitDate: daysAgo(10), recentCompletedCount: 0, nextVisitDate: null, today: TODAY, config });
-    assert.equal(keyHigh[0], TIERS.MAINTENANCE, 'a high-capacity place must not be rescued just for being mildly overdue');
+    const keyDue = rankKeyF({ place: dueQuarterly, lastVisitDate: daysAgo(95), recentCompletedCount: 0, nextVisitDate: null, today: TODAY, config });
+    const keyFill = rankKeyF({ place: notDueWeekly, lastVisitDate: daysAgo(6), recentCompletedCount: 0, nextVisitDate: null, today: TODAY, config });
+    assert.equal(keyDue[0], TIERS.DUE);
+    assert.equal(keyFill[0], TIERS.FILL);
 
     const ranked = rankCandidatesF(
       [
-        { place: highCapacityMild, lastVisitDate: daysAgo(10), recentCompletedCount: 0, nextVisitDate: null },
-        { place: lowCapacityNeglected, lastVisitDate: daysAgo(180), recentCompletedCount: 0, nextVisitDate: null },
+        { place: notDueWeekly, lastVisitDate: daysAgo(6), recentCompletedCount: 0, nextVisitDate: null },
+        { place: dueQuarterly, lastVisitDate: daysAgo(95), recentCompletedCount: 0, nextVisitDate: null },
       ],
       { today: TODAY, config }
     );
-    assert.equal(ranked[0].place, lowCapacityNeglected, 'genuine neglect on a low-capacity place outranks mild overdue on a high-capacity one');
+    assert.equal(ranked[0].place, dueQuarterly);
   });
 
-  test('fatigue delays the neglect rescue (uses the stretched cadence, not the base one)', () => {
-    // capacity high + weak -> base cadence 7. At 14 days that is exactly 2x base cadence.
-    const notFatigued = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak' });
-    const fatigued = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak' });
-
-    const keyNotFatigued = rankKeyF({ place: notFatigued, lastVisitDate: daysAgo(14), recentCompletedCount: 0, nextVisitDate: null, today: TODAY, config });
-    const keyFatigued = rankKeyF({ place: fatigued, lastVisitDate: daysAgo(14), recentCompletedCount: config.FATIGUE_THRESHOLD, nextVisitDate: null, today: TODAY, config });
-
-    assert.equal(keyNotFatigued[0], TIERS.ENDANGERED, 'without fatigue, 2x base cadence should already qualify for rescue');
-    assert.equal(keyFatigued[0], TIERS.MAINTENANCE, 'with fatigue, the same 14 days is only ~1.33x the stretched cadence - not neglected yet');
-  });
-});
-
-describe("spec's acceptance test, updated for the endangered tier", () => {
-  test('exploration wins while merely due; neglect rescues once genuinely overdue; falls back once caught up', () => {
-    const unverified = place({ capacity_status: 'estimated', capacity_level: 'high' });
-    const verifiedStrong = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'strong' }); // cadence 14
-
-    // A: merely due (20 days, 1.43x) -> exploration still wins.
-    const rankedA = rankCandidatesF(
-      [
-        { place: verifiedStrong, lastVisitDate: daysAgo(20), recentCompletedCount: 0, nextVisitDate: null },
-        { place: unverified, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null },
-      ],
-      { today: TODAY, config }
-    );
-    assert.equal(rankedA[0].place, unverified);
-
-    // B: pushed past 2x cadence (30 days, ~2.14x) -> now jumps ahead.
-    const rankedB = rankCandidatesF(
-      [
-        { place: unverified, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null },
-        { place: verifiedStrong, lastVisitDate: daysAgo(30), recentCompletedCount: 0, nextVisitDate: null },
-      ],
-      { today: TODAY, config }
-    );
-    assert.equal(rankedB[0].place, verifiedStrong);
-
-    // C: pulled back to just under threshold (27 days, ~1.93x) -> ordinary maintenance ordering again.
-    const keyC = rankKeyF({ place: verifiedStrong, lastVisitDate: daysAgo(27), recentCompletedCount: 0, nextVisitDate: null, today: TODAY, config });
-    assert.equal(keyC[0], TIERS.MAINTENANCE);
-    const rankedC = rankCandidatesF(
-      [
-        { place: verifiedStrong, lastVisitDate: daysAgo(27), recentCompletedCount: 0, nextVisitDate: null },
-        { place: unverified, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null },
-      ],
-      { today: TODAY, config }
-    );
-    assert.equal(rankedC[0].place, unverified);
-  });
-});
-
-// Step 7 (capacity-computation-spec.md §8): EXPLORATION tier tie-break.
-describe('explorationRank() - spec §8.2', () => {
-  test('base ordering: high < medium < low at zero wait (pure capacity guess)', () => {
-    assert.equal(explorationRank({ level: 'high', confidence: 'unknown', daysWaiting: 0, config }), 0);
-    assert.equal(explorationRank({ level: 'medium', confidence: 'unknown', daysWaiting: 0, config }), 1);
-    assert.equal(explorationRank({ level: 'low', confidence: 'unknown', daysWaiting: 0, config }), 2);
-  });
-
-  test('stale sorts below unknown at equal capacity - "never-asked outranks re-asked"', () => {
-    const unknownMedium = explorationRank({ level: 'medium', confidence: 'unknown', daysWaiting: 0, config });
-    const staleMedium = explorationRank({ level: 'medium', confidence: 'stale', daysWaiting: 0, config });
-    assert.ok(unknownMedium < staleMedium, 'a lower explorationRank sorts first - unknown must be lower than stale here');
-  });
-
-  test('aging pulls the rank down exactly at EXPLORATION_AGING_DAYS multiples, inert before them', () => {
-    // medium: baseRank 1. Needs 1 full aging window to reach 0.
-    assert.equal(explorationRank({ level: 'medium', confidence: 'unknown', daysWaiting: config.EXPLORATION_AGING_DAYS - 1, config }), 1, 'not yet aged a full window -> unchanged');
-    assert.equal(explorationRank({ level: 'medium', confidence: 'unknown', daysWaiting: config.EXPLORATION_AGING_DAYS, config }), 0, 'exactly one aging window -> reaches rank 0');
-
-    // low: baseRank 2. Needs 2 full aging windows to reach 0.
-    assert.equal(explorationRank({ level: 'low', confidence: 'unknown', daysWaiting: config.EXPLORATION_AGING_DAYS, config }), 1, 'one aging window is only halfway for a low-capacity place');
-    assert.equal(explorationRank({ level: 'low', confidence: 'unknown', daysWaiting: config.EXPLORATION_AGING_DAYS * 2, config }), 0, 'two aging windows -> reaches rank 0');
-  });
-
-  test('clamped at 0, never negative - a place cannot age past the front of the tier', () => {
-    assert.equal(explorationRank({ level: 'high', confidence: 'unknown', daysWaiting: 10000, config }), 0);
-    assert.equal(explorationRank({ level: 'medium', confidence: 'unknown', daysWaiting: config.EXPLORATION_AGING_DAYS * 5, config }), 0);
-  });
-
-  // A tightened CAPACITY_STALE_DAYS can make confidence flip to 'stale'
-  // before a place's already-stamped exploration_eligible_since date
-  // arrives (see the migration's header) - daysWaiting comes out negative
-  // for a little while in that window. A negative wait must never make the
-  // rank WORSE than baseRank (no credit yet is not the same as being
-  // pushed backward) - this is the input clamp, distinct from the output
-  // clamp the test above covers.
-  test('a negative daysWaiting behaves exactly like zero, never penalizes the rank further', () => {
-    assert.equal(
-      explorationRank({ level: 'medium', confidence: 'stale', daysWaiting: -30, config }),
-      explorationRank({ level: 'medium', confidence: 'stale', daysWaiting: 0, config })
-    );
-    assert.equal(explorationRank({ level: 'high', confidence: 'unknown', daysWaiting: -1000, config }), 0);
-  });
-
-  test('a low/unknown place waiting a full aging cycle sorts above a high place waiting 0 days; at daysWaiting=0 for both, ordering is pure capacity', () => {
-    const waitedLow = explorationRank({ level: 'low', confidence: 'unknown', daysWaiting: config.EXPLORATION_AGING_DAYS * 2, config });
-    const freshHigh = explorationRank({ level: 'high', confidence: 'unknown', daysWaiting: 0, config });
-    assert.ok(waitedLow <= freshHigh, 'a fully-aged low place should reach parity with (or beat) a freshly-eligible high place');
-
-    const zeroLow = explorationRank({ level: 'low', confidence: 'unknown', daysWaiting: 0, config });
-    const zeroHigh = explorationRank({ level: 'high', confidence: 'unknown', daysWaiting: 0, config });
-    assert.ok(zeroHigh < zeroLow, 'with no aging credit anywhere, capacity guess alone decides the order');
-  });
-});
-
-describe('EXPLORATION tier membership - governed by confidence, not the legacy capacity_status latch', () => {
-  test('capacityConfidence: "fresh" keeps a place OUT of exploration even if the legacy column still says "estimated"', () => {
-    const p = place({ capacity_status: 'estimated', capacity_level: 'high', relationship_level: 'weak' }); // cadence 7
-    const key = rankKeyF({ place: p, lastVisitDate: daysAgo(3), recentCompletedCount: 0, nextVisitDate: null, capacityConfidence: 'fresh', today: TODAY, config });
-    assert.notEqual(key[0], TIERS.EXPLORATION, 'confidence must govern membership now, not the stale capacity_status column');
-    assert.equal(key[0], TIERS.MAINTENANCE, 'mildly overdue, fresh, and not neglected -> ordinary maintenance ordering');
-  });
-
-  test('capacityConfidence: "stale" RE-ENTERS exploration even if the legacy column still says "verified" - impossible under the old one-way latch', () => {
-    const p = place({ capacity_status: 'verified', capacity_level: 'medium', relationship_level: 'weak' });
-    const key = rankKeyF({ place: p, lastVisitDate: daysAgo(3), recentCompletedCount: 0, nextVisitDate: null, capacityConfidence: 'stale', today: TODAY, config });
-    assert.equal(key[0], TIERS.EXPLORATION, 'a place whose declared number has gone stale must re-enter EXPLORATION for a fresh re-ask');
-  });
-
-  test('the fallback (no capacityConfidence supplied) still reproduces the OLD gate exactly, for this module\'s own bare-place tests', () => {
-    const estimated = place({ capacity_status: 'estimated' });
-    const verified = place({ capacity_status: 'verified', relationship_level: 'weak', capacity_level: 'medium' });
-    assert.equal(rankKeyF({ place: estimated, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null, today: TODAY, config })[0], TIERS.EXPLORATION);
-    assert.equal(rankKeyF({ place: verified, lastVisitDate: daysAgo(3), recentCompletedCount: 0, nextVisitDate: null, today: TODAY, config })[0], TIERS.MAINTENANCE);
-  });
-});
-
-describe('EXPLORATION ordering determinism and tiebreaks - spec §8.1/§13', () => {
-  test('the capacity rating breaks a tie in explorationRank, descending', () => {
-    // Both bucket to the same LEVEL, so explorationRank ties and the rating
-    // itself is the only thing left to separate them - the finer-grained
-    // signal that survives the 4-choices-into-3-levels collapse.
-    const lowPriority = place({ capacity_status: 'estimated', capacity_level: 'medium', capacity_seed: 7 });
-    const highPriority = place({ capacity_status: 'estimated', capacity_level: 'medium', capacity_seed: 15 });
+  test('within DUE, a shorter cadence beats a larger overdue ratio (Weekly 1.1x > Every-3-weeks 2.8x > Quarterly 3x)', () => {
+    const weekly = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak' }); // 7
+    const threeWeeks = place({ capacity_status: 'verified', capacity_level: 'medium', relationship_level: 'weak' }); // 21
+    const quarterly = place({ capacity_status: 'verified', capacity_level: 'low', relationship_level: 'weak' }); // 90
 
     const ranked = rankCandidatesF(
       [
-        { place: lowPriority, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null },
-        { place: highPriority, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null },
+        { place: quarterly, lastVisitDate: daysAgo(270), recentCompletedCount: 0, nextVisitDate: null }, // 3.0x
+        { place: threeWeeks, lastVisitDate: daysAgo(59), recentCompletedCount: 0, nextVisitDate: null }, // 2.8x
+        { place: weekly, lastVisitDate: daysAgo(8), recentCompletedCount: 0, nextVisitDate: null }, // 1.14x
       ],
       { today: TODAY, config }
     );
-    assert.equal(ranked[0].place, highPriority, 'equal explorationRank -> higher capacity rating sorts first');
+    assert.deepEqual(ranked.map((c) => c.place), [weekly, threeWeeks, quarterly]);
+    assert.ok(ranked.every((c) => c.rankKey[0] === TIERS.DUE));
   });
 
-  test('place.id is the final deterministic tiebreak, ascending, once explorationRank and the rating both tie', () => {
-    const first = place({ capacity_status: 'estimated', capacity_level: 'medium', capacity_seed: 7 });
-    const second = place({ capacity_status: 'estimated', capacity_level: 'medium', capacity_seed: 7 });
+  test('within one cadence, the more overdue place goes first', () => {
+    const a = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak' });
+    const b = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak' });
+    const ranked = rankCandidatesF(
+      [
+        { place: a, lastVisitDate: daysAgo(8), recentCompletedCount: 0, nextVisitDate: null },
+        { place: b, lastVisitDate: daysAgo(20), recentCompletedCount: 0, nextVisitDate: null },
+      ],
+      { today: TODAY, config }
+    );
+    assert.equal(ranked[0].place, b);
+  });
+
+  test('place.id is the final deterministic tiebreak, ascending', () => {
+    const first = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak', created_at: OLD });
+    const second = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak', created_at: OLD });
     const [lower, higher] = first.id < second.id ? [first, second] : [second, first];
-
     const ranked = rankCandidatesF(
       [
         { place: higher, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null },
@@ -614,12 +537,132 @@ describe('EXPLORATION ordering determinism and tiebreaks - spec §8.1/§13', () 
       ],
       { today: TODAY, config }
     );
-    assert.equal(ranked[0].place, lower, 'fully tied on rank and priority -> lower place.id sorts first');
+    assert.equal(ranked[0].place, lower);
   });
 
+  test('not knowing capacity does not make a place more urgent - unknown and fresh rank identically', () => {
+    const unknown = place({ capacity_status: 'estimated', capacity_level: 'high', relationship_level: 'weak', created_at: OLD });
+    const fresh = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak', created_at: OLD });
+    const kU = rankKeyF({ place: unknown, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null, today: TODAY, config });
+    const kF = rankKeyF({ place: fresh, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null, today: TODAY, config });
+    assert.deepEqual(kU.slice(0, 3), kF.slice(0, 3), 'same band, same cadence, same ratio - only the id differs');
+  });
+
+  test('a never-visited Quarterly place is NOT due until its cadence has passed since it entered the book - no rescue, no Infinity', () => {
+    const church = place({ capacity_status: 'estimated', capacity_level: 'low', relationship_level: 'weak', created_at: daysAgo(60) }); // 90
+    const key = rankKeyF({ place: church, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null, today: TODAY, config });
+    assert.equal(key[0], TIERS.FILL);
+    assert.equal(-key[1], 30, 'due in 30 days');
+  });
+
+  test('an all-star that is not yet due is fill like anything else - it is a label, not a band', () => {
+    const key = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak', is_all_star: true });
+    assert.equal(rankKeyF({ place: key, lastVisitDate: daysAgo(3), recentCompletedCount: 0, nextVisitDate: null, today: TODAY, config })[0], TIERS.FILL);
+  });
+});
+
+describe('FILL - soonest due first', () => {
+  test('a Weekly place due in 3 days sorts before a Quarterly place due in 5', () => {
+    const weekly = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak' }); // 7
+    const quarterly = place({ capacity_status: 'verified', capacity_level: 'low', relationship_level: 'weak' }); // 90
+    const ranked = rankCandidatesF(
+      [
+        { place: quarterly, lastVisitDate: daysAgo(85), recentCompletedCount: 0, nextVisitDate: null }, // due in 5
+        { place: weekly, lastVisitDate: daysAgo(4), recentCompletedCount: 0, nextVisitDate: null }, // due in 3 - but under the 5-day floor!
+      ],
+      { today: TODAY, config }
+    );
+    // The weekly place at 4 days is under HARD_FLOOR_DAYS and gets filtered,
+    // so this checks the floor still applies to fill. Re-run with a floor-clear wait.
+    assert.deepEqual(ranked.map((c) => c.place), [quarterly]);
+
+    const ranked2 = rankCandidatesF(
+      [
+        { place: quarterly, lastVisitDate: daysAgo(83), recentCompletedCount: 0, nextVisitDate: null }, // due in 7
+        { place: weekly, lastVisitDate: daysAgo(5), recentCompletedCount: 0, nextVisitDate: null }, // due in 2, floor-clear
+      ],
+      { today: TODAY, config }
+    );
+    assert.deepEqual(ranked2.map((c) => c.place), [weekly, quarterly]);
+    assert.ok(ranked2.every((c) => c.rankKey[0] === TIERS.FILL));
+  });
+
+  test('equal dueIn breaks toward the shorter cadence, then the lower id', () => {
+    const weekly = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak' }); // 7, visited 5 ago -> due in 2
+    const threeWeeks = place({ capacity_status: 'verified', capacity_level: 'medium', relationship_level: 'weak' }); // 21, visited 19 ago -> due in 2
+    const ranked = rankCandidatesF(
+      [
+        { place: threeWeeks, lastVisitDate: daysAgo(19), recentCompletedCount: 0, nextVisitDate: null },
+        { place: weekly, lastVisitDate: daysAgo(5), recentCompletedCount: 0, nextVisitDate: null },
+      ],
+      { today: TODAY, config }
+    );
+    assert.equal(ranked[0].place, weekly);
+  });
+});
+
+describe('explain() - the why behind a rank', () => {
+  test('due, never visited', () => {
+    const p = place({ capacity_status: 'estimated', capacity_level: 'high', relationship_level: 'weak', created_at: daysAgo(60) });
+    const e = explain({ place: p, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null, ...fixtureArgs(p), today: TODAY, config });
+    assert.equal(e.band, 'due');
+    assert.equal(e.cadenceLabel, 'Weekly');
+    assert.equal(e.anchorKind, 'never');
+    assert.equal(e.since, 60);
+    assert.equal(e.firstVisit, true);
+    assert.equal(e.promiseDate, null);
+  });
+
+  test('due, visited', () => {
+    const p = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak' });
+    const e = explain({ place: p, lastVisitDate: daysAgo(12), recentCompletedCount: 0, nextVisitDate: null, ...fixtureArgs(p), today: TODAY, config });
+    assert.equal(e.band, 'due');
+    assert.equal(e.anchorKind, 'visit');
+    assert.equal(e.since, 12);
+    assert.equal(e.firstVisit, false);
+  });
+
+  test('fill', () => {
+    const p = place({ capacity_status: 'verified', capacity_level: 'low', relationship_level: 'weak', created_at: daysAgo(60) });
+    const e = explain({ place: p, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null, ...fixtureArgs(p), today: TODAY, config });
+    assert.equal(e.band, 'fill');
+    assert.equal(e.cadenceLabel, 'Quarterly');
+    assert.equal(e.dueIn, 30);
+  });
+
+  test('promise', () => {
+    const p = place({ capacity_status: 'verified', capacity_level: 'low', relationship_level: 'weak' });
+    const e = explain({ place: p, lastVisitDate: daysAgo(10), recentCompletedCount: 0, nextVisitDate: daysAgo(2), ...fixtureArgs(p), today: TODAY, config });
+    assert.equal(e.band, 'promise');
+    assert.equal(e.promiseDate, daysAgo(2));
+  });
+
+  test('rankCandidates attaches explain and rankKey to every survivor', () => {
+    const p = place({ capacity_status: 'verified', capacity_level: 'high', relationship_level: 'weak' });
+    const ranked = rankCandidatesF([{ place: p, lastVisitDate: daysAgo(12), recentCompletedCount: 0, nextVisitDate: null }], { today: TODAY, config });
+    assert.equal(ranked[0].explain.band, 'due');
+    assert.equal(ranked[0].rankKey[0], TIERS.DUE);
+  });
+});
+
+describe('eligibility() - internal places', () => {
+  test('internal is ineligible above everything, even a due promise', () => {
+    const p = place({ is_internal: true });
+    const r = eligibilityF({ place: p, today: TODAY, lastVisitDate: daysAgo(100), nextVisitDate: TODAY, lockedElsewhere: false, config });
+    assert.equal(r.eligible, false);
+    assert.equal(r.reason, 'internal');
+  });
+
+  test('internal reports before do_not_visit', () => {
+    const p = place({ is_internal: true, do_not_visit: true });
+    assert.equal(eligibilityF({ place: p, today: TODAY, lastVisitDate: null, lockedElsewhere: false, config }).reason, 'internal');
+  });
+});
+
+describe('ordering determinism', () => {
   test('ordering is deterministic across repeated runs and independent of input array order, on identical data', () => {
     const places = ['low', 'medium', 'high', 'low', 'medium', 'high', 'low'].map((level, i) =>
-      place({ capacity_status: 'estimated', capacity_level: level, capacity_seed: (i * 7) % 5 })
+      place({ capacity_status: 'estimated', capacity_level: level, created_at: daysAgo(30 + i * 20) })
     );
     const candidates = places.map((p) => ({ place: p, lastVisitDate: null, recentCompletedCount: 0, nextVisitDate: null }));
 
@@ -631,11 +674,11 @@ describe('EXPLORATION ordering determinism and tiebreaks - spec §8.1/§13', () 
     assert.deepEqual(runC, runA, 'repeated runs over identical data must produce identical order');
   });
 
-  test('compareRankKeys generalizes cleanly to EXPLORATION\'s 4-element key alongside every other tier\'s 2-element key', () => {
-    const commitmentKey = [TIERS.COMMITMENT, 3];
-    const explorationKeyIdTwo = [TIERS.EXPLORATION, -1, 50, -2]; // place.id 2 (negated)
-    const explorationKeyIdOne = [TIERS.EXPLORATION, -1, 50, -1]; // place.id 1 (negated) - should sort first
-    assert.ok(compareRankKeys(commitmentKey, explorationKeyIdTwo) < 0, 'lower tier always wins regardless of within-tier key length');
-    assert.ok(compareRankKeys(explorationKeyIdTwo, explorationKeyIdOne) > 0, 'tier and rank tied -> the key encoding the smaller place.id must sort first');
+  test('compareRankKeys handles the 2-element promise key alongside the 4-element band keys', () => {
+    const promiseKey = [TIERS.PROMISE, 3];
+    const dueIdTwo = [TIERS.DUE, -7, 1.5, -2];
+    const dueIdOne = [TIERS.DUE, -7, 1.5, -1];
+    assert.ok(compareRankKeys(promiseKey, dueIdTwo) < 0, 'lower band always wins regardless of key length');
+    assert.ok(compareRankKeys(dueIdTwo, dueIdOne) > 0, 'band, cadence and ratio tied -> the smaller place.id sorts first');
   });
 });

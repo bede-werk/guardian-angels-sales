@@ -10,7 +10,7 @@ const { attachEncounters } = require('../services/visitEncounters');
 const { crossRepVisitsByPlace, findCrossRepFloorWarning, attachCrossRepFloorWarnings } = require('../services/crossRepFloorWarning');
 const { detectConflicts } = require('../services/conflictDetection');
 const { doNotVisitFinding } = require('../services/doNotVisit');
-const { computeCapacityForPlace, attachCapacityLevel, stampExplorationEligibility } = require('../services/capacity');
+const { computeCapacityForPlace, attachCapacityLevel } = require('../services/capacity');
 const {
   createCommitment,
   fulfillCommitment,
@@ -23,6 +23,7 @@ const { skipSweepMiddleware, snoozeSwallowsCommitment } = require('../services/v
 const { createManualVisit, editVisit, canDeleteManualVisit, canEditManualVisit } = require('../services/manualVisits');
 const { parseVisitListParams, listVisits, summarizeVisits, attachCapacityPlaceIds } = require('../services/visitQuery');
 const schedulingConfig = require('../config/scheduling');
+const { activeFocusByPlace, findFocusOwnerWarning } = require('../services/focusLists');
 
 const router = express.Router();
 router.use(skipSweepMiddleware(knex));
@@ -127,10 +128,47 @@ function snapshotFromPerson(person) {
 // attributes the observation to whichever named contact was met, when there
 // is one; a staff/receptionist/nobody-only trip leaves person_id null rather
 // than guessing.
-async function maybeCapturePreQualification({ placeId, capacityMonthlyReferrals, visitId, encounters = [] }) {
-  if (capacityMonthlyReferrals === undefined || capacityMonthlyReferrals === null || capacityMonthlyReferrals === '') return;
-  const n = Number(capacityMonthlyReferrals);
-  if (!Number.isInteger(n) || n < 0) return;
+// rotation-spec.md §3.5: completing a PRE-QUALIFICATION visit at a place
+// whose capacity is still unknown requires one of three answers - yes with
+// a rate (capacity_refers_to_homecare: true + capacity_monthly_referrals),
+// no (capacity_refers_to_homecare: false), or "couldn't ask"
+// (capacity_could_not_ask: true, which writes nothing and lets the visit
+// count). Skipping the question used to leave the place at the top of the
+// old exploration tier six days later; under the rotation it comes back on
+// its cadence, so "couldn't ask" is safe - the requirement exists so
+// "I forgot" is never the silent default. Any other visit type, and any
+// place already declared, is untouched.
+async function preQualificationAnswerMissing({ placeId, visitType, body }) {
+  if (visitType !== 'pre_qualification' || !placeId) return null;
+  if (body.capacity_could_not_ask === true) return null;
+  if (typeof body.capacity_refers_to_homecare === 'boolean') return null;
+  const capacity = await computeCapacityForPlace(knex, placeId, { asOf: orgToday() });
+  if (!capacity || capacity.confidence !== 'unknown') return null;
+  return 'A pre-qualification visit needs an answer: do they refer to homecare? Pick Yes, No, or "Couldn\'t ask".';
+}
+
+async function maybeCapturePreQualification({ placeId, capacityMonthlyReferrals, capacityRefersToHomecare, visitId, encounters = [] }) {
+  const raw = capacityMonthlyReferrals;
+  const n = Number(raw);
+  const hasNumber = !(raw === undefined || raw === null || raw === '') && Number.isInteger(n) && n >= 0;
+
+  // The qualification answer (2026-09-02). Only a real JSON `false` counts -
+  // see routes/places.js's refersToHomecareError for why strings are not
+  // coerced here.
+  const refers = typeof capacityRefersToHomecare === 'boolean' ? capacityRefersToHomecare : null;
+  const disqualifying = refers === false;
+
+  // "They don't refer to homecare" is a complete answer with NO number
+  // attached, which is exactly the case the old guard dropped on the floor -
+  // it returned early unless a rate was present, so the single most valuable
+  // pre-qual outcome could not be recorded from a visit at all.
+  if (!hasNumber && !disqualifying) return;
+
+  // DELIBERATELY NOT WRITTEN: refers === true with no number. It would set
+  // confidence to 'fresh', pulling the place out of the EXPLORATION tier for
+  // a full year, on the strength of an answer that taught us nothing about
+  // the rate. Better to keep asking. (The form only offers the number field
+  // once the answer is yes, so this is a defensive case, not a normal one.)
 
   const capacity = await computeCapacityForPlace(knex, placeId, { asOf: orgToday() });
   if (!capacity || capacity.confidence === 'fresh') return;
@@ -139,16 +177,18 @@ async function maybeCapturePreQualification({ placeId, capacityMonthlyReferrals,
   const namedEncounter = encounters.find((e) => e.person_id != null);
   await knex('capacity_observations').insert({
     place_id: placeId,
-    monthly_referrals: n,
+    // A disqualifying answer forces 0 even if a number came along with it.
+    // The two contradict each other ("we don't refer" plus a rate), and the
+    // qualification answer is the stronger statement of the pair - it is a
+    // fact about the place, where the number is an estimate of a rate that,
+    // by their own account, is zero.
+    monthly_referrals: disqualifying ? 0 : n,
     source: 'prequal',
     observed_at: observedAt,
+    refers_to_homecare: refers,
     person_id: namedEncounter ? namedEncounter.person_id : null,
     visit_id: visitId,
   });
-  // Stamps places.exploration_eligible_since to the date THIS observation
-  // goes stale - see capacity.js's stampExplorationEligibility for why.
-  await stampExplorationEligibility(knex, placeId, observedAt, schedulingConfig);
-
   // The step-6/7 dual-write bridge that used to sit here (writing the
   // legacy capacity_monthly_referrals/capacity_status columns alongside the
   // observation above) was removed 2026-08-07 once step 7 landed and was
@@ -395,8 +435,15 @@ async function fetchVisit(id) {
   if (withCommitments.place_id) {
     const byPlace = await crossRepVisitsByPlace(knex, [withCommitments.place_id]);
     withCommitments.crossRepFloorWarning = findCrossRepFloorWarning(withCommitments, byPlace.get(withCommitments.place_id) || [], schedulingConfig);
+    // "On Lisa's focus list" (focus-lists-spec.md §5) - informational only,
+    // same spirit as the floor warning above. Every create/log/edit response
+    // comes back through here, which is what makes a manual plan or a Log a
+    // Visit at someone else's focus place carry it.
+    const focus = await activeFocusByPlace(knex, [withCommitments.place_id]);
+    withCommitments.focusOwnerWarning = findFocusOwnerWarning(withCommitments, focus.get(withCommitments.place_id));
   } else {
     withCommitments.crossRepFloorWarning = null;
+    withCommitments.focusOwnerWarning = null;
   }
   return withCommitments;
 }
@@ -637,6 +684,11 @@ router.post('/', async (req, res, next) => {
     // immediately, not left null.
     if (payload.status === 'completed') payload.completed_at = knex.fn.now();
 
+    if (payload.status === 'completed') {
+      const missing = await preQualificationAnswerMissing({ placeId: numericPlaceId, visitType: payload.visit_type, body: req.body });
+      if (missing) return res.status(400).json({ error: missing, code: 'PRE_QUAL_ANSWER_REQUIRED' });
+    }
+
     // One trip row plus its encounters, all-or-nothing: a failure partway
     // through must not leave a trip recorded with half its people on it.
     const id = await knex.transaction(async (trx) => {
@@ -649,7 +701,7 @@ router.post('/', async (req, res, next) => {
     });
 
     if (payload.status === 'completed') {
-      await maybeCapturePreQualification({ placeId: numericPlaceId, capacityMonthlyReferrals: req.body.capacity_monthly_referrals, visitId: id, encounters });
+      await maybeCapturePreQualification({ placeId: numericPlaceId, capacityMonthlyReferrals: req.body.capacity_monthly_referrals, capacityRefersToHomecare: req.body.capacity_refers_to_homecare, visitId: id, encounters });
       await applyCommitmentSideEffects({
         placeId: numericPlaceId,
         visitId: id,
@@ -819,6 +871,11 @@ router.patch('/:id', async (req, res, next) => {
       update.completed_at = knex.fn.now();
     }
 
+    if (finalStatus === 'completed' && visit.place_id) {
+      const missing = await preQualificationAnswerMissing({ placeId: visit.place_id, visitType: update.visit_type ?? visit.visit_type, body: req.body });
+      if (missing) return res.status(400).json({ error: missing, code: 'PRE_QUAL_ANSWER_REQUIRED' });
+    }
+
     await knex.transaction(async (trx) => {
       await trx('visits').where({ id }).update(update);
       if (!encounters) return;
@@ -851,7 +908,7 @@ router.patch('/:id', async (req, res, next) => {
     });
 
     if (finalStatus === 'completed') {
-      await maybeCapturePreQualification({ placeId: visit.place_id, capacityMonthlyReferrals: req.body.capacity_monthly_referrals, visitId: id, encounters: encounters || [] });
+      await maybeCapturePreQualification({ placeId: visit.place_id, capacityMonthlyReferrals: req.body.capacity_monthly_referrals, capacityRefersToHomecare: req.body.capacity_refers_to_homecare, visitId: id, encounters: encounters || [] });
       await applyCommitmentSideEffects({
         placeId: visit.place_id,
         visitId: id,

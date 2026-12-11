@@ -66,7 +66,7 @@ describe('coerce - numbers', () => {
   test('rejects a fraction where a whole number is required', () => {
     assert.throws(() => coerce(field('scheduling.HARD_FLOOR_DAYS'), 5.5), /whole number/);
     // ...but allows one where the field is declared as a plain number
-    assert.equal(coerce(field('scheduling.NEGLECT_MULTIPLIER'), 2.5), 2.5);
+    assert.equal(coerce(field('scheduling.FATIGUE_MULTIPLIER'), 2.5), 2.5);
   });
 
   test('rejects text and NaN rather than storing a broken number', () => {
@@ -134,7 +134,10 @@ describe('category seed shape conversion', () => {
 describe('cross-field checks', () => {
   test('high capacity cannot start at or below medium', () => {
     assert.throws(
-      () => runCrossChecks({ 'scheduling.CAPACITY_THRESHOLDS.HIGH_MIN': 4 }),
+      // 1 is the live MEDIUM_MIN as of the 2026-09-02 retune, so this is the
+      // "at" half of "at or below" - judged against the live medium value,
+      // since this save touches only one key of the pair.
+      () => runCrossChecks({ 'scheduling.CAPACITY_THRESHOLDS.HIGH_MIN': 1 }),
       /High capacity must start above/
     );
   });

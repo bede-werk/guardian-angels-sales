@@ -2,6 +2,7 @@ import React, { useEffect, useId, useRef, useState } from 'react';
 import { api, today, formatDate, VISIT_TYPE_LABELS, DEFAULT_VISIT_TYPE } from '../api';
 import Button from './ui/Button';
 import PlacePicker from './ui/PlacePicker';
+import FocusOwnerNotice from './FocusOwnerNotice';
 
 // Manual Visit Planning (spec §3) - "I'm going to Tabitha on Thursday," said
 // directly, no route-planner draft involved. Two entry points, each with one
@@ -220,6 +221,9 @@ export default function PlanVisitModal({ placeId, placeName, date: fixedDate, us
                 <option key={u.id} value={u.id}>{u.id === userId ? `${u.name} (me)` : u.name}</option>
               ))}
             </select>
+            {/* Checked against the rep the visit is FOR, so planning for a
+                teammate at their own focus place says nothing. */}
+            <div style={{ marginTop: 6 }}><FocusOwnerNotice placeId={resolvedPlaceId} repId={assignedUserId} /></div>
           </div>
 
           <div>

@@ -57,6 +57,7 @@ const TABLE_ORDER = [
   'visit_encounters',
   'capacity_observations',
   'place_commitments',
+  'focus_list_entries',
   'schedule_drafts',
   'schedule_draft_stops',
   'settings',

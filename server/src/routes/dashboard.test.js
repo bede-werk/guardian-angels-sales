@@ -303,6 +303,126 @@ describe('GET /api/dashboard', () => {
 
   // ---------------------------------------------------- 4/5. referrals
 
+  describe('due_now (rotation-spec.md §8)', () => {
+    // The three seeded places have created_at = now, so they anchor on the
+    // dashboard's date and are FILL. This one entered the book long ago and
+    // is Quarterly (category seed for an unrated Hospice is medium -> 21d,
+    // but there is no seed here so the category table decides).
+    before(async () => {
+      // The seeded places default created_at to the REAL clock, which is
+      // decades before this file's TODAY - pin them to TODAY so they anchor
+      // on the dashboard date and read as not yet due.
+      await testKnex('places').whereIn('id', [1, 2, 3]).update({ created_at: `${TODAY} 12:00:00` });
+      await testKnex('places').insert({ id: 4, name: 'Old Church', category: 'Churches', city: 'Lincoln', created_at: '2098-01-01 12:00:00' });
+    });
+    after(async () => {
+      await testKnex('places').where({ id: 4 }).del();
+    });
+
+    test('counts every eligible place into exactly one of promise, due, or fill', async () => {
+      const body = await get();
+      const d = body.due_now;
+      assert.equal(d.promises + d.due + d.fill, 4, 'four eligible places');
+      assert.equal(d.limit, dashboardConfig.DUE_NOW_LIMIT);
+    });
+
+    test('a place that entered the book longer ago than its cadence is due, and listed with its explain', async () => {
+      const body = await get();
+      const d = body.due_now;
+      assert.equal(d.due, 1);
+      assert.equal(d.fill, 3);
+      assert.equal(d.items.length, 1);
+      assert.equal(d.items[0].place_id, 4);
+      assert.equal(d.items[0].explain.band, 'due');
+      assert.equal(d.items[0].explain.anchorKind, 'never');
+      assert.deepEqual(d.by_label, [{ label: d.items[0].explain.cadenceLabel, count: 1 }]);
+    });
+
+    test('a due commitment counts as a promise and leads the list', async () => {
+      await testKnex('place_commitments').insert({ place_id: 1, promised_date: TODAY, created_by_user_id: 1 });
+      const body = await get();
+      const d = body.due_now;
+      assert.equal(d.promises, 1);
+      assert.equal(d.items[0].place_id, 1);
+      assert.equal(d.items[0].explain.band, 'promise');
+      assert.equal(d.items[0].explain.promiseDate, TODAY);
+    });
+
+    test('fill places are counted but never listed', async () => {
+      const body = await get();
+      assert.ok(body.due_now.items.every((i) => i.explain.band !== 'fill'));
+    });
+
+    test('is the same list for every rep - the pool is shared', async () => {
+      // Everything but `focus`, the one per-rep part (focus-lists-spec.md §5).
+      const { focus: _fa, ...a } = (await get(1)).due_now;
+      const { focus: _fb, ...b } = (await get(2)).due_now;
+      assert.deepEqual(b, a);
+    });
+  });
+
+  // focus-lists-spec.md test 12: due_now.focus is the viewer's own band 1,
+  // exactly as their ranker has it, and the org-wide counts beside it do not
+  // move with who is looking.
+  describe('due_now.focus (focus-lists-spec.md test 12)', () => {
+    const { buildCandidatePool } = require('../services/scheduleDraft');
+    const { rankCandidates } = require('../services/schedulingEngine');
+    const schedulingConfig = require('../config/scheduling');
+
+    before(async () => {
+      await testKnex('places').whereIn('id', [1, 2, 3]).update({ created_at: `${TODAY} 12:00:00` });
+      await testKnex('places').insert([
+        // Long in the book, never visited: due on any cadence.
+        { id: 5, name: 'Rep A Due Weekly', category: 'Hospice', city: 'Lincoln', created_at: '2098-01-01 12:00:00' },
+        { id: 6, name: 'Rep A Due Monthly', category: 'Hospice', city: 'Lincoln', created_at: '2098-01-01 12:00:00' },
+        // Just entered: not yet due, so on the list but not in `items`.
+        { id: 7, name: 'Rep A Not Yet', category: 'Hospice', city: 'Lincoln', created_at: `${TODAY} 12:00:00` },
+        { id: 8, name: 'Rep B Due', category: 'Hospice', city: 'Lincoln', created_at: '2098-01-01 12:00:00' },
+      ]);
+      await testKnex('focus_list_entries').insert([
+        { place_id: 5, place_name: 'Rep A Due Weekly', user_id: 1, cadence_days: null },
+        { place_id: 6, place_name: 'Rep A Due Monthly', user_id: 1, cadence_days: 30 },
+        { place_id: 7, place_name: 'Rep A Not Yet', user_id: 1, cadence_days: 14 },
+        { place_id: 8, place_name: 'Rep B Due', user_id: 2, cadence_days: null },
+      ]);
+    });
+    after(async () => {
+      await testKnex('focus_list_entries').del();
+      await testKnex('places').whereIn('id', [5, 6, 7, 8]).del();
+    });
+
+    test('matches the ranker for the viewer: their due focus places, in band-1 order', async () => {
+      const f = (await get(1)).due_now.focus;
+      const pool = await buildCandidatePool(testKnex, { today: TODAY, forUserId: 1 });
+      const expected = rankCandidates(pool, { today: TODAY, config: schedulingConfig })
+        .filter((c) => c.explain.band === 'focus')
+        .map((c) => c.place.id);
+      assert.deepEqual(expected, [5, 6], 'Weekly before Monthly');
+      assert.deepEqual(f.items.map((i) => i.place_id), expected);
+      assert.ok(f.items.every((i) => i.explain.band === 'focus' && i.explain.focus.mine));
+      assert.equal(f.due, 2);
+      assert.equal(f.total, 3, 'the not-yet-due entry still counts toward the list');
+      assert.equal(f.target, schedulingConfig.FOCUS_LIST_TARGET);
+      assert.ok(Math.abs(f.load_per_week - (7 / 7 + 7 / 30 + 7 / 14)) < 1e-9);
+    });
+
+    test('each rep sees their own list', async () => {
+      const f = (await get(2)).due_now.focus;
+      assert.deepEqual(f.items.map((i) => i.place_id), [8]);
+      assert.equal(f.total, 1);
+    });
+
+    test('the pool counts are unchanged by who is viewing, and focus places sit in them as due', async () => {
+      const { focus: _fa, ...a } = (await get(1)).due_now;
+      const { focus: _fb, ...b } = (await get(2)).due_now;
+      assert.deepEqual(b, a);
+      const listed = a.items.filter((i) => [5, 6, 8].includes(i.place_id));
+      assert.equal(listed.length, 3, 'every due focus place, whoever owns it, is in the shared due list');
+      assert.ok(listed.every((i) => i.explain.band === 'due'), 'org-wide there is no focus band');
+      assert.equal(a.items.find((i) => i.place_id === 6).explain.cadenceLabel, 'Monthly', 'on its focus cadence');
+    });
+  });
+
   describe('referrals', () => {
     const daysAgo = (n) => {
       const d = new Date(Date.now() - n * 86400000);
@@ -393,6 +513,50 @@ describe('GET /api/dashboard', () => {
     // person_id is SET NULL when a person is deleted (detach-not-delete), so
     // there is nobody left to credit — the row must drop out of the
     // leaderboard rather than appear as a nameless partner.
+    test('ranks by payer value, not count - and a bigger count can lose', async () => {
+      // Two private-pay referrals (weight 1.0 each = 2.0) beat three waiver
+      // ones (0.3 each = 0.9). This is the whole point of the payer weights,
+      // and it caught a real bug on 2026-09-04: the value expression was
+      // shared between ORDER BY and SELECT, and stripping its "desc" put the
+      // LOWEST-value partner at the top of the leaderboard.
+      await testKnex('referrals').insert([
+        { person_id: 1, referral_date: TODAY, class: 'private_pay' },
+        { person_id: 1, referral_date: TODAY, class: 'private_pay' },
+        { person_id: 2, referral_date: TODAY, class: 'medicaid_waiver' },
+        { person_id: 2, referral_date: TODAY, class: 'medicaid_waiver' },
+        { person_id: 2, referral_date: TODAY, class: 'medicaid_waiver' },
+      ]);
+      const body = await get();
+      const [first, second] = body.top_referral_partners.items;
+      assert.equal(first.person_id, 1, 'two private-pay referrals outrank three waiver ones');
+      assert.ok(first.value > second.value, 'ordered by value, descending');
+      assert.equal(second.lifetime_referrals, 3, 'even though the second has more referrals');
+      assert.deepEqual(first.mix, { private_pay: 2, va: 0, medicaid_waiver: 0 });
+    });
+
+    test('a referrer at an internal place is left off the leaderboard entirely', async () => {
+      // Our own office taking a call-in is not a partner sending business
+      // (rotation-spec.md §3.8).
+      await testKnex('places').insert({ id: 5, name: 'Our Office', category: 'Community Partners', is_internal: true });
+      await testKnex('people').insert({ id: 5, name: 'Staff Member', place_id: 5 });
+      // place_id is the referral's own snapshot, stamped from the person at
+      // write time (routes/referrals.js) - the partner/call-in split reads
+      // it, the same attribution capacity's measured floor uses.
+      await testKnex('referrals').insert([
+        { person_id: 5, place_id: 5, referral_date: TODAY, class: 'private_pay' },
+        { person_id: 5, place_id: 5, referral_date: TODAY, class: 'private_pay' },
+        { person_id: 5, place_id: 5, referral_date: TODAY, class: 'private_pay' },
+      ]);
+      const body = await get();
+      assert.ok(!body.top_referral_partners.items.some((i) => i.person_id === 5), 'internal staff never appear');
+      // They are still tracked, and the split says where the business came from.
+      assert.equal(body.recent_referrals.recent_internal, 3);
+      assert.equal(body.recent_referrals.recent_partner, body.recent_referrals.recent_total - 3);
+      await testKnex('referrals').where({ person_id: 5 }).del();
+      await testKnex('people').where({ id: 5 }).del();
+      await testKnex('places').where({ id: 5 }).del();
+    });
+
     test('a referral with no person is excluded from the leaderboard', async () => {
       await testKnex('referrals').insert([
         { person_id: null, place_id: 1, referral_date: daysAgo(1) },

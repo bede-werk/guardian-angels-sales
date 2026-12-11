@@ -199,6 +199,79 @@ describe('PATCH /api/visits/:id — authorization on a still-planned visit', () 
 // that already happened, and the mark is compared against org-today, not the
 // visit's own date (only the mark's END is stored, so "was this place marked
 // back then" is unanswerable). That's exactly the behaviour these tests pin.
+// --- pre-qualification capture (2026-09-02) -------------------------------
+//
+// maybeCapturePreQualification used to return early unless a NUMBER was
+// present, which meant the single most valuable pre-qual outcome - "they
+// don't refer to homecare at all" - could not be recorded from a visit at
+// all. These pin the restructured guard.
+describe('POST /api/visits — the qualification answer at pre-qual', () => {
+  const LOG_DATE = '2020-06-20';
+
+  function logVisit(placeId, body = {}) {
+    return fetch(`${baseUrl}/api/visits`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-user-id': '1' },
+      body: JSON.stringify({
+        place_id: placeId,
+        scheduled_date: LOG_DATE,
+        status: 'completed',
+        user_id: 1,
+        encounters: [{ met_with_type: 'receptionist', outcome: 'materials_only' }],
+        ...body,
+      }),
+    });
+  }
+
+  test('"they do not refer" is captured with no number attached', async () => {
+    const [id] = await testKnex('places').insert({ name: 'Prequal No', category: 'Churches' }).returning('id');
+    const placeId = testKnex.extractId(id);
+
+    const res = await logVisit(placeId, { capacity_refers_to_homecare: false });
+    assert.equal(res.status, 201);
+
+    const obs = await testKnex('capacity_observations').where({ place_id: placeId });
+    assert.equal(obs.length, 1, 'an answer with no number is still an answer');
+    assert.equal(Boolean(obs[0].refers_to_homecare), false);
+    assert.equal(obs[0].monthly_referrals, 0);
+    assert.equal(obs[0].source, 'prequal');
+  });
+
+  test('a contradictory number is overridden by the disqualifying answer', async () => {
+    const [id] = await testKnex('places').insert({ name: 'Prequal Contradiction', category: 'Churches' }).returning('id');
+    const placeId = testKnex.extractId(id);
+
+    await logVisit(placeId, { capacity_refers_to_homecare: false, capacity_monthly_referrals: 3 });
+
+    const obs = await testKnex('capacity_observations').where({ place_id: placeId });
+    assert.equal(obs[0].monthly_referrals, 0, 'the qualification answer is the stronger of the two');
+    assert.equal(Boolean(obs[0].refers_to_homecare), false);
+  });
+
+  test('"yes they refer" with no number writes nothing, so the place keeps getting asked', async () => {
+    // Writing it would set confidence to 'fresh' and pull the place out of
+    // the EXPLORATION tier for a year on the strength of an answer that
+    // taught us nothing about the rate.
+    const [id] = await testKnex('places').insert({ name: 'Prequal Yes Only', category: 'Churches' }).returning('id');
+    const placeId = testKnex.extractId(id);
+
+    const res = await logVisit(placeId, { capacity_refers_to_homecare: true });
+    assert.equal(res.status, 201);
+    assert.equal((await testKnex('capacity_observations').where({ place_id: placeId })).length, 0);
+  });
+
+  test('a number alone still works, and leaves qualification unasked', async () => {
+    const [id] = await testKnex('places').insert({ name: 'Prequal Number Only', category: 'Churches' }).returning('id');
+    const placeId = testKnex.extractId(id);
+
+    await logVisit(placeId, { capacity_monthly_referrals: 2 });
+
+    const obs = await testKnex('capacity_observations').where({ place_id: placeId });
+    assert.equal(obs[0].monthly_referrals, 2);
+    assert.equal(obs[0].refers_to_homecare, null, 'nobody was asked the qualification question');
+  });
+});
+
 describe('POST /api/visits — do_not_visit warns on the "Log a visit" path', () => {
   const LOG_DATE = '2020-06-15';
 

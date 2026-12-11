@@ -22,6 +22,7 @@ const people = require('./routes/people');
 const referrals = require('./routes/referrals');
 const categories = require('./routes/categories');
 const settings = require('./routes/settings');
+const focus = require('./routes/focus');
 const auth = require('./routes/auth');
 const requireAuth = require('./middleware/requireAuth'); // blocks a request unless it has a valid login token
 const { loadSettings } = require('./services/settings'); // overlays the user's tunable overrides onto config/*.js
@@ -56,6 +57,7 @@ app.use('/api', people);
 app.use('/api/referrals', referrals);
 app.use('/api/categories', categories);
 app.use('/api/settings', settings);
+app.use('/api/focus', focus);
 
 // In production, serve the built React app so a single service can host both.
 if (process.env.NODE_ENV === 'production') {

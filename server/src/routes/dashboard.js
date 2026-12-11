@@ -9,6 +9,7 @@
 //   3. commitments_due        - outstanding place_commitments, overdue + next N days
 //   4. recent_referrals       - what just came in
 //   5. top_referral_partners  - who sends the most business
+//   6. due_now                - the rotation's due list (rotation-spec.md §8)
 //
 // SCOPING, because the five are deliberately not all the same:
 // (1) and (2) are about the logged-in rep's own day and week, so they take
@@ -16,6 +17,12 @@
 // and cross-rep by design (see services/placeCommitments.js's header), and a
 // referral belongs to the person who sent it, not to whoever typed it in.
 // Narrowing those three to one rep would hide real work rather than focus it.
+// (6) is org-wide too, and deliberately: the pool is shared (rotation-spec.md
+// §0), so what is due is the same list for every rep, and whoever goes first
+// takes it. Its one per-rep part is `due_now.focus` (focus-lists-spec.md §5):
+// the viewing rep's own due focus places, in the order their route planner
+// would take them. The org-wide counts beside it are ranked with no rep, so
+// they are the same whoever is looking.
 const express = require('express');
 const knex = require('../db/knex');
 const dashboardConfig = require('../config/dashboard');
@@ -23,6 +30,9 @@ const referralsConfig = require('../config/referrals');
 const { orgToday } = require('../services/orgDate');
 const { recentWindowCutoff } = require('../services/referralMetrics');
 const { skipSweepMiddleware } = require('../services/visitLifecycle');
+const { buildCandidatePool } = require('../services/scheduleDraft');
+const { rankCandidates } = require('../services/schedulingEngine');
+const schedulingConfig = require('../config/scheduling');
 const {
   addDays,
   daysBetween,
@@ -54,7 +64,7 @@ router.get('/', async (req, res, next) => {
     const horizonEnd = addDays(date, dashboardConfig.COMMITMENT_HORIZON_DAYS);
     const referralCutoff = recentWindowCutoff();
 
-    const [todayVisits, weekVisits, commitments, recentReferrals, topPartners] =
+    const [todayVisits, weekVisits, commitments, recentReferrals, topPartners, recentSplit] =
       await Promise.all([
         // --- 1. today ----------------------------------------------------
         // Every visit dated today for this rep, in route order. lat/lng come
@@ -188,7 +198,10 @@ router.get('/', async (req, res, next) => {
             'r.person_id',
             'pe.name as person_name',
             'pe.title as person_title',
-            'p.name as place_name'
+            'p.name as place_name',
+            // Our own office (rotation-spec.md §3.8): the row stays - it is
+            // tracked - but reads as a call-in rather than a partner referral.
+            'p.is_internal as internal'
           ),
 
         // --- 5. top referral partners ------------------------------------
@@ -203,10 +216,18 @@ router.get('/', async (req, res, next) => {
         // (referrals.place_id, the frozen snapshot, is what capacity.js
         // reads instead, for the opposite and equally deliberate reason -
         // see HANDOFF.md §18.)
+        //
+        // Ranked by VALUE, not count (rotation-spec.md §3.7): each referral
+        // weighs its payer source's CLASS_WEIGHT, read at call time so a
+        // Settings change shows on the next load. Count breaks ties. Staff
+        // at our own office (rotation-spec.md §3.8) are left out entirely -
+        // a call-in they took is not a partner sending business.
         knex('referrals as r')
           .join('people as pe', 'pe.id', 'r.person_id')
           .leftJoin('places as p', 'p.id', 'pe.place_id')
+          .where((qb) => qb.whereNull('p.is_internal').orWhere('p.is_internal', false))
           .groupBy('r.person_id', 'pe.name', 'pe.title', 'pe.place_id', 'p.name', 'p.city')
+          .orderByRaw(classValueOrderSql('r.class'), classWeightBindings())
           .orderByRaw('COUNT(*) desc')
           .orderByRaw("MAX(COALESCE(r.referral_date, '')) desc")
           .orderBy('pe.name', 'asc')
@@ -220,8 +241,25 @@ router.get('/', async (req, res, next) => {
             'p.city',
             knex.raw('COUNT(*) as lifetime_referrals'),
             knex.raw("MAX(COALESCE(r.referral_date, '')) as last_referral_date"),
-            knex.raw('SUM(CASE WHEN r.referral_date >= ? THEN 1 ELSE 0 END) as recent_referrals', [referralCutoff])
+            knex.raw('SUM(CASE WHEN r.referral_date >= ? THEN 1 ELSE 0 END) as recent_referrals', [referralCutoff]),
+            knex.raw(`${classValueSql('r.class')} as value`, classWeightBindings()),
+            knex.raw("SUM(CASE WHEN r.class = 'private_pay' THEN 1 ELSE 0 END) as private_pay"),
+            knex.raw("SUM(CASE WHEN r.class = 'va' THEN 1 ELSE 0 END) as va"),
+            knex.raw("SUM(CASE WHEN r.class = 'medicaid_waiver' THEN 1 ELSE 0 END) as medicaid_waiver")
           ),
+
+        // --- 4b. partner vs call-in split, recent window ---------------
+        // How much of the recent business came through partners and how
+        // much through our own office (rotation-spec.md §3.8) - by the
+        // referral's own place snapshot, the same attribution capacity uses.
+        knex('referrals as r')
+          .leftJoin('places as p', 'p.id', 'r.place_id')
+          .where('r.referral_date', '>=', referralCutoff)
+          .select(
+            knex.raw('SUM(CASE WHEN p.is_internal = 1 OR p.is_internal = true THEN 1 ELSE 0 END) as internal_count'),
+            knex.raw('COUNT(*) as total')
+          )
+          .first(),
       ]);
 
     // ---- today, assembled ------------------------------------------------
@@ -229,6 +267,26 @@ router.get('/', async (req, res, next) => {
     // rep never went, snoozed means it was deliberately deferred (and never
     // gets a new scheduled_date - HANDOFF §19), so neither belongs in the
     // day's distance or its stop numbering.
+    // --- 6. due now --------------------------------------------------
+    // The same ranked pool the route planner builds a day from, as of the
+    // dashboard's date. Promises are band 0, due places band 1; fill (not
+    // yet due) is counted but never listed - the card is about what is due.
+    // One extra pass over the book on each dashboard load; the pool builder
+    // is the same one every planner call already pays for.
+    //
+    // One pool, ranked twice: org-wide (no forUserId - focus places sit in
+    // the due band on their focus cadence, and nobody's list is excluded)
+    // for the shared counts, and for the viewer for their focus part. The
+    // pool build is the expensive half, so it is not repeated.
+    const viewerId = userId ?? req.user?.id ?? null;
+    const pool = await buildCandidatePool(knex, { today: date, forUserId: viewerId });
+    const ranked = rankCandidates(pool.map((c) => ({ ...c, forUserId: null })), { today: date, config: schedulingConfig });
+    const dueNow = summariseDueNow(ranked, dashboardConfig.DUE_NOW_LIMIT);
+    if (viewerId != null) {
+      const rankedForViewer = rankCandidates(pool, { today: date, config: schedulingConfig });
+      dueNow.focus = summariseFocusDue(pool, rankedForViewer, viewerId, schedulingConfig);
+    }
+
     const route = todayVisits.filter((v) => v.status === 'planned' || v.status === 'completed');
     const drive = routeDriveEstimate(route);
     const counts = { planned: 0, completed: 0, skipped: 0, snoozed: 0 };
@@ -303,7 +361,11 @@ router.get('/', async (req, res, next) => {
 
       recent_referrals: {
         limit: dashboardConfig.RECENT_REFERRALS_LIMIT,
-        items: recentReferrals,
+        window_days: referralsConfig.RECENT_WINDOW_DAYS,
+        recent_total: Number(recentSplit?.total ?? 0),
+        recent_internal: Number(recentSplit?.internal_count ?? 0),
+        recent_partner: Number(recentSplit?.total ?? 0) - Number(recentSplit?.internal_count ?? 0),
+        items: recentReferrals.map((r) => ({ ...r, internal: !!r.internal })),
       },
 
       top_referral_partners: {
@@ -313,15 +375,105 @@ router.get('/', async (req, res, next) => {
           ...p,
           lifetime_referrals: Number(p.lifetime_referrals),
           recent_referrals: Number(p.recent_referrals),
+          value: Number(p.value),
+          mix: { private_pay: Number(p.private_pay), va: Number(p.va), medicaid_waiver: Number(p.medicaid_waiver) },
           // '' is the COALESCE placeholder the ordering needs, not a date -
           // don't let it reach the client as one.
           last_referral_date: p.last_referral_date || null,
         })),
       },
+
+      due_now: dueNow,
     });
   } catch (err) {
     next(err);
   }
 });
 
+// SQL for a referral's weighted value by payer source, with the weights read
+// from config at CALL time (a Settings change applies on the next load).
+// Bindings order matches the CASE arms. The ORDER BY needs its own `desc`
+// and the SELECT alias must not have one, so they are separate functions -
+// folding them into one string is what put a single-referral partner at the
+// top of the leaderboard on 2026-09-04.
+function classValueSql(column) {
+  return `SUM(CASE ${column} WHEN 'private_pay' THEN ? WHEN 'va' THEN ? WHEN 'medicaid_waiver' THEN ? ELSE 0 END)`;
+}
+function classValueOrderSql(column) {
+  return `${classValueSql(column)} desc`;
+}
+function classWeightBindings() {
+  const w = referralsConfig.CLASS_WEIGHT;
+  return [w.private_pay, w.va, w.medicaid_waiver];
+}
+
+// The Due Now card's data from a ranked pool: how many promises have come
+// due, how many places are due by cadence label, how many are not yet due
+// (fill), and the first `limit` promise/due rows in rank order with their
+// explain. Pure - exported for the tests.
+function summariseDueNow(ranked, limit) {
+  const byLabel = new Map(); // label -> { count, days }
+  let promises = 0;
+  let due = 0;
+  let fill = 0;
+  for (const c of ranked) {
+    const band = c.explain?.band;
+    if (band === 'promise') {
+      promises += 1;
+    } else if (band === 'due') {
+      due += 1;
+      const entry = byLabel.get(c.explain.cadenceLabel) || { count: 0, days: c.explain.cadenceDays };
+      entry.count += 1;
+      byLabel.set(c.explain.cadenceLabel, entry);
+    } else {
+      fill += 1;
+    }
+  }
+  // Cadence labels in cadence order (shortest first), not alphabetical.
+  const by_label = [...byLabel.entries()]
+    .sort((a, b) => a[1].days - b[1].days)
+    .map(([label, { count }]) => ({ label, count }));
+  const items = ranked
+    .filter((c) => c.explain?.band !== 'fill')
+    .slice(0, limit)
+    .map((c) => ({
+      place_id: c.place.id,
+      name: c.place.name,
+      category: c.place.category,
+      region: c.place.region,
+      city: c.place.city,
+      explain: c.explain,
+    }));
+  return { promises, due, fill, by_label, limit, items };
+}
+
+// due_now.focus (focus-lists-spec.md §5): the viewer's list in numbers, plus
+// their DUE focus places (band 1) in rank order - exactly the stops their
+// route planner would put first. `total` and `load_per_week` count every
+// active entry, including one that is snoozed or under the floor today;
+// `due` and `items` only what the planner would actually propose. Pure -
+// exported for the tests.
+function summariseFocusDue(pool, rankedForViewer, viewerId, config) {
+  const entries = pool.filter((c) => c.focus && c.focus.userId === viewerId);
+  const items = rankedForViewer
+    .filter((c) => c.explain?.band === 'focus')
+    .map((c) => ({
+      place_id: c.place.id,
+      name: c.place.name,
+      category: c.place.category,
+      region: c.place.region,
+      city: c.place.city,
+      explain: c.explain,
+    }));
+  return {
+    due: items.length,
+    total: entries.length,
+    target: config.FOCUS_LIST_TARGET,
+    load_per_week: entries.reduce((sum, c) => sum + 7 / (c.focus.cadenceDays ?? config.FOCUS_DEFAULT_CADENCE_DAYS), 0),
+    items,
+  };
+}
+
 module.exports = router;
+module.exports.summariseDueNow = summariseDueNow;
+module.exports.summariseFocusDue = summariseFocusDue;

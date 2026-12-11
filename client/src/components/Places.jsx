@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { api, formatDate, CAPACITY_LABELS } from '../api';
-import { CapacityChip, CategoryChip, AllStarChip } from './ui/Chip';
+import { CapacityChip, CategoryChip, AllStarChip, FocusChip } from './ui/Chip';
 import Button from './ui/Button';
 import EmptyState from './ui/EmptyState';
 import PlaceDetail from './PlaceDetail';
@@ -11,8 +11,9 @@ import RateCapacityModal from './RateCapacityModal';
 // Searchable / filterable place directory with last-visit + contact info.
 // Clicking any row opens that place's full detail (PlaceDetail.jsx).
 export default function Places({ userId }) {
-  const [filters, setFilters] = useState({ categories: [], allCategories: [], regions: [], capacityLevels: [], allStarCount: 0, allStarTarget: 0 }); // dropdown options, loaded once
-  const [q, setQ] = useState({ search: '', category: '', capacity: '', allStar: '', region: '', sort: '' }); // current filter values
+  const [filters, setFilters] = useState({ categories: [], allCategories: [], regions: [], capacityLevels: [], allStarCount: 0 }); // dropdown options, loaded once
+  const [q, setQ] = useState({ search: '', category: '', capacity: '', allStar: '', region: '', focus: '', sort: '' }); // current filter values
+  const [users, setUsers] = useState([]); // the team, for the Focus filter's per-rep options
   const [rows, setRows] = useState([]); // the filtered place list from the API
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -38,6 +39,10 @@ export default function Places({ userId }) {
   useEffect(() => {
     loadFilters();
   }, [loadFilters]);
+
+  useEffect(() => {
+    api.users.list().then(setUsers).catch(() => {});
+  }, []);
 
   const load = useCallback(async () => {
     const requestId = ++requestIdRef.current;
@@ -119,15 +124,33 @@ export default function Places({ userId }) {
             <div>
               <label className="field">Capacity</label>
               {/* One dropdown for the user, two params for the server:
-                  all-star is orthogonal to the level (a low-capacity all-star
-                  is the entire point of the flag), so it can't just be a
-                  fourth capacity value - but it belongs in the same "how much
-                  does this place matter" control rather than a sixth filter. */}
+                  all-star is orthogonal to the level (a prized place need not
+                  be a high-volume one), so it can't just be a fourth capacity
+                  value - but it belongs in the same "how much does this place
+                  matter" control rather than a sixth filter. */}
               <select value={q.allStar === '1' ? ALL_STAR_OPTION : q.capacity} onChange={handleCapacityChange}>
                 <option value="">All</option>
                 {filters.capacityLevels.map((l) => <option key={l} value={l}>{CAPACITY_LABELS[l]}</option>)}
                 <option disabled>──────────</option>
-                <option value={ALL_STAR_OPTION}>★ All-stars{filters.allStarCount ? ` (${filters.allStarCount})` : ''}</option>
+                <option value={ALL_STAR_OPTION}>⭐ All-stars{filters.allStarCount ? ` (${filters.allStarCount})` : ''}</option>
+                {/* Not a fourth level - it is the absence of one. Sits below
+                    the separator with all-stars because both answer "how much
+                    does this place matter" without being a rung on the scale.
+                    This is the only way to audit what has been disqualified. */}
+                <option value="not_qualified">Not qualified</option>
+              </select>
+            </div>
+            <div>
+              <label className="field">Focus</label>
+              {/* focus-lists-spec.md §7. The server takes mine / any / none
+                  or a rep's id; "Mine" is whoever is signed in. */}
+              <select value={q.focus} onChange={set('focus')}>
+                <option value="">All</option>
+                <option value="mine">Mine</option>
+                <option value="any">Anyone's</option>
+                <option value="none">Not on a list</option>
+                {users.length > 0 && <option disabled>──────────</option>}
+                {users.map((u) => <option key={u.id} value={String(u.id)}>{u.name}</option>)}
               </select>
             </div>
             <div>
@@ -144,7 +167,7 @@ export default function Places({ userId }) {
                     (all-stars first, then capacity high -> low, A-Z within
                     each) - named here rather than left blank so the list's
                     resting order isn't a mystery. */}
-                <option value="">Default (★, then capacity)</option>
+                <option value="">Default (⭐, then capacity)</option>
                 <option value="name_asc">Name (A-Z)</option>
                 <option value="last_visited_desc">Last visited (newest first)</option>
                 <option value="last_visited_asc">Last visited (oldest/never first)</option>
@@ -184,7 +207,7 @@ export default function Places({ userId }) {
             <thead>
               <tr>
                 <th>Organization</th>
-                <th aria-label="All-star" />
+                <th aria-label="All-star and focus list" />
                 <th>Category</th>
                 <th>Capacity</th>
                 <th>Region</th>
@@ -196,9 +219,19 @@ export default function Places({ userId }) {
               {rows.map((p) => (
                 <tr key={p.id} onClick={() => setSelected(p.id)}>
                   <td><strong>{p.name}</strong></td>
-                  <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}><AllStarChip isAllStar={p.is_all_star} /></td>
+                  <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                    <span className="tag-list" style={{ justifyContent: 'flex-end', flexWrap: 'nowrap' }}>
+                      <FocusChip focus={p.focus} />
+                      <AllStarChip isAllStar={p.is_all_star} />
+                    </span>
+                  </td>
                   <td><CategoryChip category={p.category} /></td>
-                  <td><CapacityChip level={p.capacity_level} /></td>
+                  {/* capacity_qualified is the COMPUTED answer (declared +
+                      seed + measured), not the raw refers_to_homecare seed
+                      column - a place disqualified through a real pre-qual
+                      conversation (capacity_observations) carries a null
+                      seed and would not show here on the raw column alone. */}
+                  <td><CapacityChip level={p.capacity_level} notQualified={p.capacity_qualified === false} /></td>
                   <td className="muted tiny">{p.region}</td>
                   <td className="tiny">
                     {p.referral_metrics.lifetime_referrals > 0 ? (

@@ -4,6 +4,7 @@ import Button from './ui/Button';
 import PersonModal from './PersonModal';
 import AssignPersonModal from './AssignPersonModal';
 import useClosingTransition from '../hooks/useClosingTransition';
+import FocusOwnerNotice from './FocusOwnerNotice';
 
 // The only two things that can honestly have happened on a trip where the rep
 // met no one: nothing, or materials got left with nobody to hand them to.
@@ -244,6 +245,17 @@ export default function VisitLogModal({ visit, placeId, placeName, initialPerson
   // row server-side, never overwriting a place column.
   const [place, setPlace] = useState(null);
   const [avgReferrals, setAvgReferrals] = useState('');
+  // The qualification half of pre-qualification (2026-09-02): '' unanswered,
+  // 'yes' they refer to homecare, 'no' they do not. Held as a string rather
+  // than a tri-state boolean because it is bound to two radio inputs;
+  // converted to a real JSON boolean on save, since the server refuses a
+  // string here on purpose (a string 'false' is truthy and would silently
+  // qualify a place meant to be excluded).
+  const [refersToHomecare, setRefersToHomecare] = useState('');
+  // "Couldn't ask" (rotation-spec.md §3.5) - a third complete answer that
+  // writes nothing. The visit still counts and resets the place's clock, so
+  // the place comes back on its cadence rather than at the top of a queue.
+  const [couldNotAsk, setCouldNotAsk] = useState(false);
 
   // The notice lives at the bottom of the form now, right above Save - but
   // this form routinely scrolls past a full screen (encounters, commitments,
@@ -435,11 +447,21 @@ export default function VisitLogModal({ visit, placeId, placeName, initialPerson
 
   // Every encounter has to say what happened - an unanswered one would be
   // scored at the model's unknown-outcome floor, silently under-crediting it.
+  // A pre-qualification visit at a place nobody has declared has ONE job -
+  // ask the question - so completing it requires one of the three answers
+  // (rotation-spec.md §3.5). The server enforces the same rule; this is what
+  // stops the rep discovering it at the save. Any other visit type, and any
+  // place already declared, is unaffected.
+  const preQualAnswerRequired =
+    needsPreQual && form.visit_type === 'pre_qualification' && place?.capacity?.confidence === 'unknown';
+  const preQualAnswered = couldNotAsk || refersToHomecare !== '';
+
   const canSave =
     !loadingTrip &&
     form.notes.trim() &&
     encounters.length > 0 &&
-    encounters.every((e) => detailFor(e.key).outcome);
+    encounters.every((e) => detailFor(e.key).outcome) &&
+    (!preQualAnswerRequired || preQualAnswered);
 
   // Ticking a kind of person met. "Nobody" is mutually exclusive with
   // everything else - "I met nobody AND the receptionist" is a contradiction -
@@ -546,6 +568,14 @@ export default function VisitLogModal({ visit, placeId, placeName, initialPerson
       // DB integer column) rather than erroring, so an un-rounded "12.5"
       // would otherwise look saved but quietly never land.
       if (needsPreQual && avgReferrals !== '') payload.capacity_monthly_referrals = Math.max(0, Math.round(Number(avgReferrals)));
+      // Sent independently of the number, because "they don't refer to
+      // homecare" is a complete answer with no number attached - and the most
+      // valuable pre-qual outcome there is, since it takes the place out of
+      // the rotation. The server writes an observation on either signal.
+      if (needsPreQual && refersToHomecare !== '') payload.capacity_refers_to_homecare = refersToHomecare === 'yes';
+      // Tells the server the question was put and went unanswered, so the
+      // required-answer check passes without writing an observation.
+      if (couldNotAsk) payload.capacity_could_not_ask = true;
       if (conflicts.length > 0) payload.force = true; // "Save anyway" - re-submit past the warnings already shown
       let saved;
       if (isEditing) {
@@ -624,6 +654,9 @@ export default function VisitLogModal({ visit, placeId, placeName, initialPerson
           </div>
         ) : (
           <div className="modal-body">
+            {/* The visit's own rep when editing a scheduled stop, otherwise
+                whoever is logging it now (the same rule save() uses). */}
+            <FocusOwnerNotice placeId={resolvedPlaceId} repId={visit?.user_id ?? userId} />
             {status !== 'planned' && (
               <div>
                 <label className="field" htmlFor={`${uid}-date`}>Date</label>
@@ -875,23 +908,78 @@ export default function VisitLogModal({ visit, placeId, placeName, initialPerson
               </div>
               {needsPreQual && (
                 <div>
-                  {/* Stale is a refresh of a real prior answer, not a first
-                      ask - phrased accordingly (spec §11). 'unknown' (never
-                      pre-qualified) keeps the original first-ask wording. */}
-                  <label className="field" htmlFor={`${uid}-avg-referrals`}>
-                    {place.capacity.confidence === 'stale' && place.capacity.declared
-                      ? `Last time we heard ~${place.capacity.declared.value}/month. Still about right?`
-                      : 'Avg. referrals/month discovered at pre-qual'}
-                  </label>
-                  <input
-                    id={`${uid}-avg-referrals`}
-                    type="number"
-                    min="0"
-                    step="1"
-                    placeholder="Optional"
-                    value={avgReferrals}
-                    onChange={(e) => setAvgReferrals(e.target.value)}
-                  />
+                  {/* TWO QUESTIONS, ASKED IN ORDER (2026-09-02). The
+                      qualification question comes first because it gates the
+                      other one: "how many a month" is meaningless until you
+                      know they refer at all, and inferring "never" from a
+                      typed 0 is exactly the collapse the separate field
+                      exists to prevent - a firm sending four cases a YEAR
+                      also types 0. */}
+                  <label className="field">Do they refer to homecare?</label>
+                  <div className="tag-list" style={{ marginBottom: 8 }}>
+                    <Button
+                      size="small"
+                      variant={refersToHomecare === 'yes' ? 'primary' : 'secondary'}
+                      title="They refer to homecare. Tell us roughly how often below."
+                      onClick={() => { setRefersToHomecare(refersToHomecare === 'yes' ? '' : 'yes'); setCouldNotAsk(false); }}
+                    >
+                      Yes
+                    </Button>
+                    <Button
+                      size="small"
+                      variant={refersToHomecare === 'no' ? 'primary' : 'secondary'}
+                      title="They do not refer to homecare at all. The route planner will stop proposing this place; you can still plan a visit here by hand."
+                      onClick={() => { setRefersToHomecare(refersToHomecare === 'no' ? '' : 'no'); setCouldNotAsk(false); }}
+                    >
+                      No
+                    </Button>
+                    <Button
+                      size="small"
+                      variant={couldNotAsk ? 'primary' : 'secondary'}
+                      title="You couldn't put the question this time. Nothing is recorded, the visit still counts, and the place comes back on its normal cadence."
+                      onClick={() => { setCouldNotAsk((v) => !v); setRefersToHomecare(''); }}
+                    >
+                      Couldn&rsquo;t ask
+                    </Button>
+                  </div>
+                  {preQualAnswerRequired && !preQualAnswered && (
+                    <p className="tiny" style={{ margin: '0 0 8px', color: 'var(--mauve)' }}>
+                      This is a pre-qualification visit, so it needs one of these three answers before you can save it.
+                    </p>
+                  )}
+                  {couldNotAsk ? (
+                    <p className="tiny muted" style={{ margin: 0 }}>
+                      Nothing recorded. {place.name || 'This place'} stays unqualified and comes back on its normal cadence.
+                    </p>
+                  ) : refersToHomecare === 'no' ? (
+                    <p className="tiny muted" style={{ margin: 0 }}>
+                      This takes {place.name || 'the place'} out of the route planner. You can still plan a visit here by hand,
+                      and we&rsquo;ll ask again in a year.
+                    </p>
+                  ) : (
+                    <>
+                      {/* Stale is a refresh of a real prior answer, not a first
+                          ask - phrased accordingly (spec §11). 'unknown' (never
+                          pre-qualified) keeps the original first-ask wording. */}
+                      <label className="field" htmlFor={`${uid}-avg-referrals`}>
+                        {place.capacity.confidence === 'stale' && place.capacity.declared
+                          ? `Last time we heard ~${place.capacity.declared.value}/month. Still about right?`
+                          : 'Avg. referrals/month discovered at pre-qual'}
+                      </label>
+                      <input
+                        id={`${uid}-avg-referrals`}
+                        type="number"
+                        min="0"
+                        step="1"
+                        placeholder="Optional"
+                        value={avgReferrals}
+                        onChange={(e) => setAvgReferrals(e.target.value)}
+                      />
+                      <p className="tiny muted" style={{ margin: '4px 0 0' }}>
+                        Enter 0 if they refer less than once a month.
+                      </p>
+                    </>
+                  )}
                 </div>
               )}
             </div>

@@ -13,6 +13,7 @@
 // a null. What a null place snapshot does and doesn't cost is on POST below.
 const express = require('express');
 const knex = require('../db/knex');
+const referralsConfig = require('../config/referrals');
 
 const router = express.Router();
 
@@ -23,18 +24,19 @@ const router = express.Router();
 // This is a suggestion list, not a whitelist: the column is free text (see
 // migration 20260828010000) and the server never rejects a new value. It
 // exists so two people typing the same payer spell it the same way.
-router.get('/classes', async (req, res, next) => {
-  try {
-    const rows = await knex('referrals')
-      .whereNotNull('class')
-      .whereNot('class', '')
-      .distinct('class')
-      .orderBy('class');
-    res.json(rows.map((r) => r.class));
-  } catch (err) {
-    next(err);
-  }
+// The three payer sources, in value order (rotation-spec.md §3.7). A fixed
+// list since 2026-09-04 - it used to be the distinct values already typed.
+router.get('/classes', (req, res) => {
+  res.json(Object.entries(referralsConfig.REFERRAL_CLASSES).map(([key, label]) => ({ key, label })));
 });
+
+function referralClassError(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (!referralsConfig.REFERRAL_CLASSES[value]) {
+    return `class must be one of ${Object.keys(referralsConfig.REFERRAL_CLASSES).join(', ')}`;
+  }
+  return null;
+}
 
 // POST /api/referrals - log a referral for a person. The referral's place_id
 // is a snapshot of that person's place *at the time it's logged* (not
@@ -63,6 +65,8 @@ router.post('/', async (req, res, next) => {
     const { person_id, referral_date, notes } = req.body;
     const referralClass = req.body.class;
     if (!person_id) return res.status(400).json({ error: 'person_id is required' });
+    const classErr = referralClassError(referralClass);
+    if (classErr) return res.status(400).json({ error: classErr });
     const numericPersonId = Number(person_id);
     if (Number.isNaN(numericPersonId)) return res.status(404).json({ error: 'Person not found' });
 
@@ -99,7 +103,11 @@ router.patch('/:id', async (req, res, next) => {
     const update = {};
     if (req.body.referral_date !== undefined) update.referral_date = req.body.referral_date || null;
     if (req.body.notes !== undefined) update.notes = req.body.notes || null;
-    if (req.body.class !== undefined) update.class = req.body.class || null;
+    if (req.body.class !== undefined) {
+      const classErr = referralClassError(req.body.class);
+      if (classErr) return res.status(400).json({ error: classErr });
+      update.class = req.body.class || null;
+    }
 
     await knex('referrals').where({ id }).update(update);
     res.json(await knex('referrals').where({ id }).first());

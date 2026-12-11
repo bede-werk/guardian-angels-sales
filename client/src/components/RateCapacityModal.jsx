@@ -86,61 +86,66 @@ export default function RateCapacityModal({ onClose, onSaved }) {
   // land here, so an untouched place is never written - "skippable" in the
   // real sense, not "silently defaulted to something."
   const [pending, setPending] = useState({});
-  // place_id -> boolean. Separate from `pending` because the two answer
-  // different questions and either can be changed without the other: capacity
-  // is "how much do they send," all-star is "does this one outrank its own
-  // volume." Merging them into a single pending map would make "I only
-  // toggled the star" indistinguishable from "I re-confirmed the rating."
-  const [pendingStars, setPendingStars] = useState({});
-  const [allStarTarget, setAllStarTarget] = useState(0);
+  // The Key-account star used to be toggled here too, with its own pending
+  // map and an "n of 6" counter. Removed 2026-12-10 (focus-lists-spec.md
+  // §3.5): the flag became the display-only All-star, no longer a capacity
+  // input, and this screen is about capacity. It is set from the place form.
   const [editingIds, setEditingIds] = useState(() => new Set());
 
   useEffect(() => {
     // A-Z within each category group below - the directory's default order
-    // (all-stars first, then capacity) would sort this screen by the very
-    // thing it exists to let you change.
+    // (all-stars first, then capacity) is not how a rating pass is worked.
     api.places({ sort: 'name_asc' })
       .then(setPlaces)
       .catch((e) => setError(e.message))
       .finally(() => setLoading(false));
-    // The target only - the COUNT is derived live from `places` + pending
-    // edits below, so it moves as you toggle rather than lagging a save.
-    api.filters().then((f) => setAllStarTarget(f.allStarTarget || 0)).catch(() => {});
   }, []);
 
-  function currentSeed(place) {
-    return Object.prototype.hasOwnProperty.call(pending, place.id) ? pending[place.id] : place.capacity_seed;
+  // THE PENDING MAP HOLDS A RATING KEY, NOT A NUMBER (changed 2026-09-02).
+  // It had to: `never` has no entry in CAPACITY_SEED_VALUES because it is not
+  // a rate, and `occasional` stores 0, so a numeric pending value cannot
+  // distinguish "refers a few times a year" from "does not refer at all."
+  // The key is the durable identity; seed and refers_to_homecare are derived
+  // from it at save time (see seedForKey/refersForKey below).
+  function savedKey(place) {
+    return capacityRatingKey(place.capacity_seed, seedChoices, place.refers_to_homecare);
   }
 
-  function currentStar(place) {
-    return Object.prototype.hasOwnProperty.call(pendingStars, place.id) ? pendingStars[place.id] : !!place.is_all_star;
+  function currentKey(place) {
+    return Object.prototype.hasOwnProperty.call(pending, place.id) ? pending[place.id] : savedKey(place);
   }
 
-  function toggleStar(place) {
-    setPendingStars((p) => {
-      const next = { ...p };
-      const picked = !currentStar(place);
-      // Back to the saved value = no longer a change, so drop the entry
-      // entirely rather than leaving a no-op that inflates the save count.
-      if (picked === !!place.is_all_star) delete next[place.id];
-      else next[place.id] = picked;
-      return next;
-    });
+  // `never` carries a seed of 0 rather than null on purpose: the place really
+  // does send zero a month, and a null seed would drop it back to the
+  // category keyword guess, which could then render a disqualified church as
+  // "medium capacity."
+  function seedForKey(key) {
+    if (key == null) return null;
+    return key === 'never' ? seedChoices.occasional ?? 0 : seedChoices[key];
   }
 
-  function choose(place, value) {
+  // null, not true, for the three rate choices. `null` means "nobody has
+  // answered the qualification question", which is the honest state - rating
+  // a place `major` is a claim about volume, not a report of having asked
+  // them whether they refer. What matters is that it CLEARS a previous
+  // `never`, which null does.
+  function refersForKey(key) {
+    return key === 'never' ? false : null;
+  }
+
+  function choose(place, key) {
     setPending((p) => {
       const next = { ...p };
       // Clicking the already-selected choice clears it back to "no read."
-      const picked = currentSeed(place) === value ? null : value;
+      const picked = currentKey(place) === key ? null : key;
       // Unlike the relationship rater, landing back on the place's SAVED
-      // value is still a real change here, because saving re-stamps
+      // rating is still a real change here, because saving re-stamps
       // capacity_seeded_at and that's what confirms the inherited rating. So
       // the pending entry is only dropped when the place was already
-      // confirmed AND the value is unchanged - otherwise "yes, still Steady"
-      // would be silently discarded as a no-op and the place would never
-      // leave the review queue.
-      if (picked === place.capacity_seed && place.capacity_seeded_at) delete next[place.id];
+      // confirmed AND the rating is unchanged - otherwise "yes, still
+      // Average" would be silently discarded as a no-op and the place would
+      // never leave the review queue.
+      if (picked === savedKey(place) && place.capacity_seeded_at) delete next[place.id];
       else next[place.id] = picked;
       return next;
     });
@@ -163,14 +168,12 @@ export default function RateCapacityModal({ onClose, onSaved }) {
   // unlike stopEditing (used when the row itself is clicked), which just
   // hides the picker and keeps any pending pick.
   function cancelEdit(id) {
-    const drop = (map) => {
+    setPending((map) => {
       if (!Object.prototype.hasOwnProperty.call(map, id)) return map;
       const next = { ...map };
       delete next[id];
       return next;
-    };
-    setPending(drop);
-    setPendingStars(drop); // Cancel backs out of the whole row, star included.
+    });
     stopEditing(id);
   }
 
@@ -178,23 +181,34 @@ export default function RateCapacityModal({ onClose, onSaved }) {
   // what's saved. `level` is the raw bucket key (for color).
   function rowDisplay(place) {
     const touched = Object.prototype.hasOwnProperty.call(pending, place.id);
-    const value = touched ? pending[place.id] : place.capacity_seed;
-    if (value == null) {
+    const key = currentKey(place);
+    const stamp = touched ? formatDate(today()) : place.capacity_seeded_at ? formatDate(place.capacity_seeded_at) : 'Never rated';
+
+    if (key == null) {
+      // Either genuinely unrated, or rated at a number that is no longer one
+      // of the choices - the rate values are Settings-editable, so retuning
+      // one strands everything rated at the old number. Both read as "we do
+      // not have a current read on this place," which is true either way.
+      const stranded = !touched && place.capacity_seed != null;
       return {
         level: null,
-        status: 'Not rated - guessing from category',
-        ratedAt: 'Never rated',
+        status: stranded ? `${place.capacity_seed}/mo (no longer a choice)` : 'Not rated - guessing from category',
+        ratedAt: stamp,
       };
     }
-    const key = capacityRatingKey(value, seedChoices);
-    const level = previewLevel(value, thresholds);
+
+    if (key === 'never') {
+      // No capacity level and deliberately no colour from the level scale -
+      // this place is not low capacity, it is out of the book entirely, and
+      // showing it as "Low" would put it back on the same shelf as the elder
+      // law firm that sends four a year.
+      return { level: null, status: 'Never - out of the planner', ratedAt: stamp };
+    }
+
     return {
-      level,
-      // A stored value matching no current choice means the Settings values
-      // were retuned after this place was rated. Say so plainly rather than
-      // rendering a blank - it's a real prompt to re-rate, not an error.
-      status: key ? CAPACITY_RATING_LABELS[key] : `${value}/mo (no longer a choice)`,
-      ratedAt: touched ? formatDate(today()) : place.capacity_seeded_at ? formatDate(place.capacity_seeded_at) : 'Never rated',
+      level: previewLevel(seedForKey(key), thresholds),
+      status: CAPACITY_RATING_LABELS[key],
+      ratedAt: stamp,
     };
   }
 
@@ -204,14 +218,12 @@ export default function RateCapacityModal({ onClose, onSaved }) {
       // A place touched this session stays visible even once it no longer
       // matches the unrated filter - otherwise rating a place would make its
       // own row vanish mid-pass, which is disorienting and hides mistakes.
-      const touched =
-        Object.prototype.hasOwnProperty.call(pending, p.id) ||
-        Object.prototype.hasOwnProperty.call(pendingStars, p.id);
+      const touched = Object.prototype.hasOwnProperty.call(pending, p.id);
       if (unratedOnly && p.capacity_seeded_at && !touched) return false;
       if (!term) return true;
       return p.name.toLowerCase().includes(term) || (p.category || '').toLowerCase().includes(term);
     });
-  }, [places, search, unratedOnly, pending, pendingStars]);
+  }, [places, search, unratedOnly, pending]);
 
   // Grouped by category, which is how the judgment actually gets made: a rep
   // comparing all their hospices to each other rates far more consistently
@@ -226,27 +238,21 @@ export default function RateCapacityModal({ onClose, onSaved }) {
     return [...byCategory.entries()].sort((a, b) => a[0].localeCompare(b[0]));
   }, [filtered]);
 
-  const changeCount = Object.keys(pending).length + Object.keys(pendingStars).length;
+  const changeCount = Object.keys(pending).length;
   const unratedCount = places.filter((p) => !p.capacity_seeded_at).length;
-  // Counted live off pending edits, not off the server's number, so the tally
-  // moves the instant a star is toggled. This visible count IS the mechanism
-  // that keeps all-star scarce - see migration 20260824000000 on why the flag
-  // it replaces died without one.
-  const allStarCount = places.filter((p) => currentStar(p)).length;
-  const overTarget = allStarTarget > 0 && allStarCount > allStarTarget;
 
   async function save() {
     setSaving(true);
     setError(null);
     try {
-      // One entry per touched place, carrying whichever of the two fields
-      // actually changed - the server treats an absent key as "leave it".
-      const ids = new Set([...Object.keys(pending), ...Object.keys(pendingStars)]);
-      const entries = [...ids].map((id) => {
-        const entry = { place_id: Number(id) };
-        if (Object.prototype.hasOwnProperty.call(pending, id)) entry.seed = pending[id];
-        if (Object.prototype.hasOwnProperty.call(pendingStars, id)) entry.is_all_star = pendingStars[id];
-        return entry;
+      // One entry per touched place. A rating writes BOTH fields, always as
+      // a pair. Sending the seed alone would leave a stale refers_to_homecare
+      // behind it, so re-rating a place that was marked `never` to `average`
+      // would move the number and leave the place excluded from the planner
+      // anyway.
+      const entries = Object.keys(pending).map((id) => {
+        const key = pending[id];
+        return { place_id: Number(id), seed: seedForKey(key), refers_to_homecare: refersForKey(key) };
       });
       await api.rateCapacity(entries);
       onSaved?.();
@@ -289,16 +295,6 @@ export default function RateCapacityModal({ onClose, onSaved }) {
             </label>
           </div>
 
-          {/* The scarcity counter. Deliberately always visible rather than
-              only when over - a budget you can only see once you have blown
-              it is not a budget. */}
-          <div className={overTarget ? 'warn-banner' : 'tiny muted'}>
-            <strong>★ {allStarCount} of {allStarTarget} all-stars</strong>
-            {overTarget
-              ? ` — over target. Nothing stops you, but the whole point of all-star is that it stays scarce: past ${allStarTarget} or so it starts meaning "most places" instead of "the ones that matter most."`
-              : '. The handful of places that matter most.'}
-          </div>
-
           {loading ? (
             <div className="tiny muted">Loading places…</div>
           ) : grouped.length === 0 ? (
@@ -310,7 +306,7 @@ export default function RateCapacityModal({ onClose, onSaved }) {
                   <div className="tiny" style={{ fontWeight: 700 }}>{category}</div>
                   <div>
                     {rows.map((place, i) => {
-                      const seed = currentSeed(place);
+                      const pickedKey = currentKey(place);
                       const editing = editingIds.has(place.id);
                       const { level, status, ratedAt } = rowDisplay(place);
                       return (
@@ -328,7 +324,6 @@ export default function RateCapacityModal({ onClose, onSaved }) {
                           onClick={saving ? undefined : () => (editing ? stopEditing(place.id) : startEditing(place.id))}
                         >
                           <span className="tiny" style={{ flex: 1, minWidth: 140 }}>
-                            {currentStar(place) && <span title="All-star" style={{ color: 'var(--mauve)', fontWeight: 700 }}>★ </span>}
                             {place.name}
                             {!editing && (
                               <span className="muted">
@@ -340,34 +335,31 @@ export default function RateCapacityModal({ onClose, onSaved }) {
                           {editing ? (
                             <span className="tag-list" style={{ flex: 'unset' }}>
                               {CAPACITY_RATING_KEYS.map((key) => {
-                                const value = seedChoices[key];
-                                const lands = previewLevel(value, thresholds);
+                                const selected = pickedKey === key;
+                                // Each choice states which bucket it lands in,
+                                // computed live from the thresholds rather than
+                                // hardcoded - both the rates and the thresholds
+                                // are Settings-editable, so printing the mapping
+                                // is what keeps that coupling visible instead of
+                                // silent. `never` has no bucket to print: it is
+                                // not a rate.
+                                const value = seedForKey(key);
+                                const lands = key === 'never'
+                                  ? 'Not qualified — the route planner will stop proposing it.'
+                                  : `About ${value}/month, which currently reads ${CAPACITY_LABELS[previewLevel(value, thresholds)]} capacity.`;
                                 return (
                                   <Button
                                     key={key}
                                     size="small"
-                                    variant={seed === value ? 'primary' : 'secondary'}
-                                    title={`${CAPACITY_RATING_HINTS[key]} — about ${value}/month, which currently reads ${CAPACITY_LABELS[lands]} capacity.${seed === value ? ' Click again to clear.' : ''}`}
-                                    onClick={(e) => { e.stopPropagation(); choose(place, value); }}
+                                    variant={selected ? 'primary' : 'secondary'}
+                                    title={`${CAPACITY_RATING_HINTS[key]} — ${lands}${selected ? ' Click again to clear.' : ''}`}
+                                    onClick={(e) => { e.stopPropagation(); choose(place, key); }}
                                     disabled={saving}
                                   >
                                     {CAPACITY_RATING_LABELS[key]}
                                   </Button>
                                 );
                               })}
-                              <Button
-                                size="small"
-                                variant={currentStar(place) ? 'primary' : 'secondary'}
-                                title={
-                                  currentStar(place)
-                                    ? 'Remove this place from the all-stars'
-                                    : 'Mark as an all-star: one of the handful of places that matter most'
-                                }
-                                onClick={(e) => { e.stopPropagation(); toggleStar(place); }}
-                                disabled={saving}
-                              >
-                                ★
-                              </Button>
                               <Button
                                 variant="secondary"
                                 size="small"

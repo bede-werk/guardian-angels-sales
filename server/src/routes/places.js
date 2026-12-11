@@ -6,17 +6,18 @@ const knex = require('../db/knex');
 const { regionForPlace } = require('../services/priority');
 const { geocodeAddress } = require('../services/geocoding');
 const { validatePhone } = require('../services/phone');
-const { referralMetricsByPersonId, referralMetricsByPlaceId, metricsFor, EMPTY_METRICS } = require('../services/referralMetrics');
+const { referralMetricsByPersonId, referralMetricsByPlaceId, metricsFor, EMPTY_METRICS, payerMixByPlaceId, payerMixFor } = require('../services/referralMetrics');
 const { compareDatesAsc } = require('../services/sortHelpers');
 const { computeRelationshipForPlaces, relationshipFor, LEVELS: RELATIONSHIP_LEVELS } = require('../services/relationship');
 const { attachEncounters } = require('../services/visitEncounters');
 const { crossRepVisitsByPlace, attachCrossRepFloorWarnings } = require('../services/crossRepFloorWarning');
-const { computeCapacityForPlace, computeCapacityForPlaces, stampExplorationEligibility, latestObservationsByPlace } = require('../services/capacity');
+const { computeCapacityForPlace, computeCapacityForPlaces, latestObservationsByPlace } = require('../services/capacity');
 const { orgToday } = require('../services/orgDate');
 const { skipSweepMiddleware } = require('../services/visitLifecycle');
 const { createCommitment, rescheduleCommitment, waiveCommitment, deleteCommitment, attachCommitmentsMade } = require('../services/placeCommitments');
 const { onPlaceGeocoded } = require('../services/backfillQueue');
 const schedulingConfig = require('../config/scheduling');
+const { activeFocusByPlace, detachPlaceFromLists } = require('../services/focusLists');
 
 // The three real capacity buckets - same list capacity.js's own
 // bucketForMonthlyReferrals resolves into, used here only to validate
@@ -38,6 +39,23 @@ function capacityRank(level) {
   return CAPACITY_RANK[level] ?? 3;
 }
 
+// The `focus` field on a place row (focus-lists-spec.md §5): who has it on
+// their list and at what cadence (null = the Settings default), or null for
+// a shared-pool place. The detail route adds entry_id so PlaceDetail can act
+// on the entry.
+function focusSummary(f, { withEntryId = false } = {}) {
+  if (!f) return null;
+  const out = { user_id: f.userId, user_name: f.userName, cadence_days: f.cadenceDays };
+  if (withEntryId) {
+    // The single-place view (PlaceDetail) also gets the Settings default, so
+    // its cadence dropdown can mark "· default" without a second request.
+    // Read at call time (THE ONE RULE).
+    out.entry_id = f.entryId;
+    out.default_cadence_days = schedulingConfig.FOCUS_DEFAULT_CADENCE_DAYS;
+  }
+  return out;
+}
+
 // A-Z by place name, the explicit `name_asc` sort and the tiebreaker inside
 // every group of the default order below.
 function compareByPlaceName(a, b) {
@@ -47,9 +65,10 @@ function compareByPlaceName(a, b) {
 // The default directory order: all-stars first as one group above the whole
 // list, then capacity level high -> low, alphabetical within each group.
 // All-stars sit above every tier rather than at the top of their own tier
-// because the flag is orthogonal to the level (a low-capacity all-star is
-// the whole point of it, see the EDITABLE comment below) - burying one in
-// the Low group is exactly what pinning them is meant to prevent.
+// because the flag is orthogonal to the level (a prized place need not be a
+// high-volume one) - burying one in the Low group would hide the places the
+// team has marked as the ones it values most. Same behaviour the flag had as
+// is_key_account; only the name and meaning changed (focus-lists-spec.md §3.5).
 function compareByDefault(a, b) {
   if (!!a.is_all_star !== !!b.is_all_star) return a.is_all_star ? -1 : 1;
   const byCapacity = capacityRank(a.capacity_level) - capacityRank(b.capacity_level);
@@ -118,6 +137,26 @@ function capacitySeedError(seed) {
   return null;
 }
 
+// The qualification answer (2026-09-02) - "does this place refer to homecare
+// at all?", the question that decides whether a place is in the route
+// planner's book. TRI-STATE, and the third state is the important one:
+// true/false are real answers, null means nobody has said either way and
+// reads as ELIGIBLE. See services/capacity.js's QUALIFICATION block.
+//
+// '' is accepted as null so a form that clears the field behaves like every
+// other nullable field in this file. A string 'true'/'false' is NOT accepted
+// - the client sends JSON booleans, and coercing strings here would make
+// 'false' (truthy) silently qualify a place that was meant to be excluded.
+function refersToHomecareError(v) {
+  if (v === undefined || v === null || v === '') return null;
+  if (typeof v !== 'boolean') return 'refers_to_homecare must be true, false, or null';
+  return null;
+}
+
+function normalizeRefersToHomecare(v) {
+  return v === undefined || v === null || v === '' ? null : v;
+}
+
 // null/'' is the "indefinite" case (or "not marked", when do_not_visit
 // itself is false) - anything else must be a real YYYY-MM-DD date.
 function doNotVisitUntilError(v) {
@@ -138,10 +177,13 @@ function doNotVisitUntilError(v) {
 // in 20260825000000, so there is nothing left to exclude.)
 // do_not_visit was previously a schema field with no write path anywhere in
 // the app (only ever read, by schedulingEngine.js's eligibility() guard) -
-// added here now because capacity-computation-spec.md §4/§11 gives it its
-// first real UI entry point: a dismissible "this place reports no winnable
-// referrals" suggestion on a zero-capacity place. Plain boolean, no
-// validation beyond the truthy coercion PATCH already does everywhere else.
+// added here because capacity-computation-spec.md §4/§11 gave it its first
+// real UI entry point. (That entry point was originally a dismissible "this
+// place reports no winnable referrals" prompt on a zero-capacity place; it
+// was removed 2026-09-02 when the retuned scale made 0 mean "refers less than
+// once a month" instead - see spec §4.2. PlaceDetail's Upcoming Visits card
+// is the write path now.) Plain boolean, no validation beyond the truthy
+// coercion PATCH already does everywhere else.
 //
 // do_not_visit_until (added 2026-08-10) is do_not_visit's own "until" date,
 // same shape/convention as places.snooze_until - the client always writes
@@ -155,11 +197,10 @@ function doNotVisitUntilError(v) {
 // tie-break. Both columns were dropped outright in 20260825000000. See
 // services/priority.js's header for the full reasoning.
 //
-// is_all_star (2026-08-24) is a plain boolean passthrough - the soft target in
-// config/scheduling.js's ALL_STAR_TARGET is surfaced to the client as a live
-// count (see /meta/filters below) and warned about there, deliberately NOT
-// enforced here. Bede's call: past the target it warns and lets it through.
-const EDITABLE = ['name', 'category', 'capacity_seed', 'is_all_star', 'address', 'city', 'state', 'zip', 'phone', 'notes', 'do_not_visit', 'do_not_visit_until'];
+// is_all_star is a plain boolean passthrough: a display-only "one of our
+// prized places" flag any rep sets by hand, with no target and no effect on
+// the ranker (focus-lists-spec.md §3.5; was is_key_account until 2026-12-10).
+const EDITABLE = ['name', 'category', 'capacity_seed', 'is_all_star', 'is_internal', 'refers_to_homecare', 'address', 'city', 'state', 'zip', 'phone', 'notes', 'do_not_visit', 'do_not_visit_until'];
 
 // relationship_level_override is the manual "I know this one, trust me over
 // the math" escape hatch on the otherwise-computed relationship level (see
@@ -261,10 +302,6 @@ router.post('/', async (req, res, next) => {
       zip: zip || null,
       phone: phone || null,
       region: regionForPlace({ city, zip }),
-      // Never pre-qualified yet - eligible for EXPLORATION from day one. See
-      // the migration that added this column for why it's stamped
-      // explicitly here rather than left to a schema-level default.
-      exploration_eligible_since: orgToday(),
     };
     let coords = null;
     if (address || city || zip) {
@@ -300,14 +337,21 @@ router.post('/', async (req, res, next) => {
 // and its four call sites spread the row directly.)
 
 // GET /api/places - searchable / filterable list with last-visit + contact info.
-// Query params: search, category, tier, region, sort (all-stars then
+// Query params: search, category, capacity, allStar, unrated, region,
+// focus (mine | any | none | <user id> - focus-lists-spec.md §5), sort (all-stars then
 // capacity level, A-Z within each [default] | name_asc |
 // last_visited_desc | last_visited_asc | my_last_visited_desc |
 // my_last_visited_asc | referrals_desc | referrals_asc | last_referral_desc |
 // last_referral_asc).
 router.get('/', async (req, res, next) => {
   try {
-    const { search, category, capacity, allStar, unrated, region, sort } = req.query;
+    const { search, category, capacity, allStar, unrated, region, sort, focus } = req.query;
+
+    // Validated up front so a typo is a 400, not a silently unfiltered list.
+    const focusUserId = focus && /^\d+$/.test(String(focus)) ? Number(focus) : null;
+    if (focus && !['mine', 'any', 'none'].includes(focus) && !focusUserId) {
+      return res.status(400).json({ error: 'focus must be mine, any, none, or a rep id' });
+    }
 
     // Subquery: last *completed* visit per place. A visit that's only planned
     // (on today's route but not yet done) must not count as a real visit.
@@ -356,11 +400,25 @@ router.get('/', async (req, res, next) => {
     // marker - see the PATCH handler, which stamps it even when a rep
     // re-confirms the same value.
     if (unrated === '1') query.whereNull('p.capacity_seeded_at');
-    // Its own param rather than a fourth value on `capacity`: an all-star is
-    // orthogonal to the level, not another level (a low-capacity all-star is
-    // the whole point of the flag). The Places filter bar folds both into one
-    // dropdown for the user - see Places.jsx - but they stay separate here.
+    // Its own param rather than a fourth value on `capacity`: all-star is
+    // orthogonal to the level, not another level. The Places filter bar folds
+    // both into one dropdown for the user - see Places.jsx - but they stay
+    // separate here.
     if (allStar === '1') query.where('p.is_all_star', true);
+    // On a focus list right now: an ACTIVE entry (removed_at null). `none` is
+    // the shared pool.
+    if (focus) {
+      const activeEntry = (qb) => {
+        qb.select(knex.raw('1'))
+          .from('focus_list_entries as fe')
+          .whereRaw('fe.place_id = p.id')
+          .whereNull('fe.removed_at');
+        if (focus === 'mine') qb.where('fe.user_id', req.user.id);
+        else if (focusUserId) qb.where('fe.user_id', focusUserId);
+      };
+      if (focus === 'none') query.whereNotExists(activeEntry);
+      else query.whereExists(activeEntry);
+    }
 
     // Just a deterministic base - sortPlaces() below decides the order the
     // directory actually renders in, and needs a stable starting point for
@@ -413,6 +471,9 @@ router.get('/', async (req, res, next) => {
     // just below it.
     const capacityByPlace = await computeCapacityForPlaces(knex, ids);
 
+    // Whose focus list each place is on, if anyone's (one batched query).
+    const focusByPlace = await activeFocusByPlace(knex, ids);
+
     let decorated = places.map((p) => {
       const rel = relationshipFor(relationshipByPlace, p.id);
       const cap = capacityByPlace.get(p.id);
@@ -425,9 +486,26 @@ router.get('/', async (req, res, next) => {
         relationship_score: rel.score,
         capacity_level: cap ? cap.level : null,
         capacity_level_source: cap ? cap.levelSource : null,
+        // The COMPUTED answer (declared + seed + measured, capacity.js's own
+        // resolution ladder) - NOT `p.refers_to_homecare`, which is only the
+        // seed half of that ladder (the rating screen's `Never`). A place
+        // disqualified by a real pre-qual conversation (recorded on
+        // capacity_observations, via PlaceDetail's "Add pre-qualification")
+        // carries a null seed and would silently fail a raw-column check -
+        // this bit for real on 2026-09-02's own smoke test, caught by a
+        // browser pass before this shipped, not by the unit suite.
+        capacity_qualified: cap ? cap.qualified : null,
+        focus: focusSummary(focusByPlace.get(p.id)),
       };
     });
-    if (capacity) decorated = decorated.filter((p) => p.capacity_level === capacity);
+    // 'not_qualified' is a value the capacity_level scale cannot express (it
+    // is the absence of a level, not one of them), so it is matched here
+    // rather than added to filters.capacityLevels - see Places.jsx, which
+    // renders it below a separator for the same reason the all-star option
+    // sits there. Without it there is no way to audit what has been
+    // disqualified, and 77 churches could quietly leave the book unreviewed.
+    if (capacity === 'not_qualified') decorated = decorated.filter((p) => p.capacity_qualified === false);
+    else if (capacity) decorated = decorated.filter((p) => p.capacity_level === capacity && p.capacity_qualified !== false);
     decorated = sortPlaces(decorated, sort);
 
     res.json(decorated);
@@ -485,8 +563,13 @@ router.get('/check-duplicate', async (req, res, next) => {
 //
 // A null/'' seed CLEARS a place's rating (back to the category guess) rather
 // than being rejected, same as the single-place PATCH. Each entry may carry
-// `seed`, `is_all_star`, or both; an absent key leaves that field untouched,
-// so starring a place doesn't silently re-stamp its rating date.
+// `seed`, `refers_to_homecare`, or both; an absent key leaves that field
+// untouched.
+//
+// The all-star flag is NOT accepted here any more (focus-lists-spec.md §3.5):
+// it stopped being a capacity input when it lost its cadence effect, and this
+// screen is about capacity. It is set from the place form instead. An entry
+// carrying only the old key now changes nothing and gets the 400 below.
 //
 // Re-runnable by design. Re-rating a place overwrites its value and re-stamps
 // capacity_seeded_at, and re-confirming the SAME value still re-stamps it:
@@ -503,10 +586,8 @@ router.post('/rate-capacity', async (req, res, next) => {
       const placeId = Number(entry?.place_id);
       if (!Number.isInteger(placeId)) return res.status(400).json({ error: 'each entry needs a numeric place_id' });
 
-      // An entry may carry either field, or both - the rating screen lets a
-      // rep star a place without re-rating it, and vice versa. An ABSENT key
-      // means "leave this one alone", which is why each field is built into
-      // the update object conditionally rather than defaulted.
+      // An ABSENT key means "leave this one alone", which is why each field
+      // is built into the update object conditionally rather than defaulted.
       const update = {};
       if ('seed' in entry) {
         const seedErr = capacitySeedError(entry.seed);
@@ -515,10 +596,23 @@ router.post('/rate-capacity', async (req, res, next) => {
         update.capacity_seed = clearing ? null : Number(entry.seed);
         update.capacity_seeded_at = clearing ? null : orgToday();
       }
-      if ('is_all_star' in entry) update.is_all_star = !!entry.is_all_star;
+      // The `Never` choice on the rating screen. Sent as its own key rather
+      // than inferred from a seed of 0, because `occasional` is ALSO 0 - "a
+      // few a year" and "not at all" are the same integer and only this field
+      // separates them (see migration 20260902000000).
+      //
+      // Explicitly nullable, and that is what makes re-rating work: a place
+      // previously marked `never` and now rated `average` sends
+      // refers_to_homecare: null, which clears the exclusion. Without a way
+      // to send null, a mistaken `never` would be unfixable from this screen.
+      if ('refers_to_homecare' in entry) {
+        const qErr = refersToHomecareError(entry.refers_to_homecare);
+        if (qErr) return res.status(400).json({ error: `place ${placeId}: ${qErr}` });
+        update.refers_to_homecare = normalizeRefersToHomecare(entry.refers_to_homecare);
+      }
 
       if (!Object.keys(update).length) {
-        return res.status(400).json({ error: `place ${placeId}: entry changes nothing - send seed, is_all_star, or both` });
+        return res.status(400).json({ error: `place ${placeId}: entry changes nothing - send seed, refers_to_homecare, or both` });
       }
       writes.push({ id: placeId, update });
     }
@@ -572,12 +666,9 @@ router.get('/meta/filters', async (req, res, next) => {
       capacityLevels: CAPACITY_LEVELS,
       seedChoices: schedulingConfig.CAPACITY_SEED_VALUES,
       capacityThresholds: schedulingConfig.CAPACITY_THRESHOLDS,
-      // The all-star scarcity pair. The count is what keeps this flag from
-      // drifting into meaninglessness the way ⭐ Priority did - it has to be
-      // visible wherever the flag is set, so it ships alongside the target
-      // rather than being something each screen counts for itself.
+      // Shown beside the All-stars filter option. Just a count: the flag has
+      // no target since it became display-only (focus-lists-spec.md §3.5).
       allStarCount: Number(allStarRow.n) || 0,
-      allStarTarget: schedulingConfig.ALL_STAR_TARGET,
     });
   } catch (err) {
     next(err);
@@ -652,6 +743,11 @@ router.get('/:id', async (req, res, next) => {
     // (who already has referrals on their record) is added.
     const peopleIds = people.map((p) => p.id);
     const metricsByPerson = await referralMetricsByPersonId(knex, peopleIds);
+    // Payer mix (rotation-spec.md §3.7) is by the referral's own place
+    // snapshot, not the current roster - the same attribution capacity's
+    // measured floor uses, and the same one the ranker's private-pay bump
+    // reads, so the panel and the cadence can never disagree.
+    const mixByPlace = await payerMixByPlaceId(knex, [place.id], orgToday());
 
     const peopleWithMetrics = people.map((c) => ({
       ...c,
@@ -714,12 +810,16 @@ router.get('/:id', async (req, res, next) => {
       .orderBy('pc.id', 'asc')
       .select('pc.*', 'pe.name as person_name', 'u.name as created_by_name');
 
+    const focusByPlace = await activeFocusByPlace(knex, [place.id]);
+
     res.json({
       ...place,
+      focus: focusSummary(focusByPlace.get(place.id), { withEntryId: true }),
       visits,
       upcoming_visits: upcomingVisits,
       people: peopleWithMetrics,
       referral_metrics: referralMetrics,
+      payer_mix: payerMixFor(mixByPlace, place.id),
       relationship: relationshipFor(relationshipByPlace, place.id),
       capacity,
       capacity_observations: capacityObservations,
@@ -879,6 +979,8 @@ router.post('/:id/capacity-observations', async (req, res, next) => {
 
     const referralsErr = monthlyReferralsError(req.body.monthly_referrals);
     if (referralsErr) return res.status(400).json({ error: referralsErr });
+    const qualErr = refersToHomecareError(req.body.refers_to_homecare);
+    if (qualErr) return res.status(400).json({ error: qualErr });
 
     const observedAt = orgToday();
     const [row] = await knex('capacity_observations')
@@ -887,13 +989,16 @@ router.post('/:id/capacity-observations', async (req, res, next) => {
         monthly_referrals: Math.round(Number(req.body.monthly_referrals)),
         source: 'manual',
         observed_at: observedAt,
+        // The declared half of the qualification answer. Unlike the seed on
+        // `places`, THIS one ages: it only disqualifies while the observation
+        // is fresh, so a `false` recorded here lapses after
+        // CAPACITY_STALE_DAYS and the place returns to the exploration tier
+        // to be re-asked. That is the annual re-qualification.
+        refers_to_homecare: normalizeRefersToHomecare(req.body.refers_to_homecare),
         note: req.body.note || null,
       })
       .returning('id');
     const observationId = knex.extractId(row);
-    // Stamps places.exploration_eligible_since to the date THIS observation
-    // goes stale - see capacity.js's stampExplorationEligibility for why.
-    await stampExplorationEligibility(knex, id, observedAt, schedulingConfig);
     const observation = await knex('capacity_observations').where({ id: observationId }).first();
     res.status(201).json(observation);
   } catch (err) {
@@ -902,13 +1007,10 @@ router.post('/:id/capacity-observations', async (req, res, next) => {
 });
 
 // DELETE /api/places/:id/capacity-observations/:observationId - undo a
-// mis-entered row (fat-fingered number, wrong place). Deliberately does NOT
-// touch places.exploration_eligible_since even if this was the observation
-// that stamped it - that value is a one-way "stamp on write, never
-// re-derive" clock (see capacity.js's stampExplorationEligibility and the
-// migration that added the column), so the worst case here is the place
-// waits a little longer than ideal before re-entering EXPLORATION, never a
-// false-urgent flag from a phantom row.
+// mis-entered row (fat-fingered number, wrong place). Deleting the newest
+// observation makes the place read 'unknown' again on the next computation,
+// which is the honest answer - and, under the rotation, costs it nothing but
+// its next visit being a pre-qualification again.
 router.delete('/:id/capacity-observations/:observationId', async (req, res, next) => {
   try {
     const id = Number(req.params.id);
@@ -918,16 +1020,6 @@ router.delete('/:id/capacity-observations/:observationId', async (req, res, next
     if (!existing) return res.status(404).json({ error: 'Observation not found' });
 
     await knex('capacity_observations').where({ id: observationId }).del();
-
-    // The deleted observation's own write stamped exploration_eligible_since
-    // up to CAPACITY_STALE_DAYS out (see capacity.js's stampExplorationEligibility) -
-    // left alone, a mis-entered observation deleted right after would freeze
-    // this place out of EXPLORATION's aging/starvation-guard credit until
-    // that stale future date. Re-stamp from whatever observation is now the
-    // newest remaining one, or back to today if none remain.
-    const remaining = await latestObservationsByPlace(knex, [id], orgToday());
-    const newest = remaining.get(id);
-    await stampExplorationEligibility(knex, id, newest ? newest.observedAt : orgToday(), schedulingConfig);
 
     res.status(204).end();
   } catch (err) {
@@ -1074,11 +1166,20 @@ router.delete('/:id/snooze', async (req, res, next) => {
 // SET NULL), and every visit logged here survives the same way (its
 // place_name snapshot is what keeps that history readable afterward). This
 // is permanent for the place's own details, but not for anyone's history.
+//
+// Focus-list entries detach the same way (migration 20261210020000), but
+// first, in the same transaction: every entry's place_name snapshot is
+// refreshed to the current name and any active entry is closed, so the
+// place leaves its rep's list as closed history rather than as an "active"
+// entry pointing at nothing.
 router.delete('/:id', async (req, res, next) => {
   try {
     const id = Number(req.params.id);
     if (Number.isNaN(id)) return res.status(404).json({ error: 'Place not found' });
-    const deleted = await knex('places').where({ id }).del();
+    const deleted = await knex.transaction(async (trx) => {
+      await detachPlaceFromLists(trx, id, req.user.id);
+      return trx('places').where({ id }).del();
+    });
     if (!deleted) return res.status(404).json({ error: 'Place not found' });
     res.status(204).end();
   } catch (err) {

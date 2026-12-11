@@ -12,9 +12,10 @@
 // RelationshipDetail.jsx's PlaceRelationship already uses - this file is
 // presentational, driven by callback props.
 import React, { useEffect, useState } from 'react';
-import { formatDate, CAPACITY_LABELS, isDoNotVisitActive } from '../api';
+import { formatDate, today, CAPACITY_LABELS } from '../api';
 import Button from './ui/Button';
 import { CapacityChip } from './ui/Chip';
+import { possessive } from '../focus';
 
 const LEVELS = ['high', 'medium', 'low'];
 
@@ -26,10 +27,22 @@ const OBSERVATION_SOURCE_LABELS = { prequal: 'asked on a visit', manual: 'entere
 
 // 'YYYY-MM-DD' -> "3 days ago" / "6 months ago" / "1 year ago" - coarse on
 // purpose, this is a "does this feel current" read, not a precise clock.
+// PRE-EXISTING BUG, fixed 2026-09-02: this used to diff `dateStr` (a
+// calendar date, midnight UTC) against `Date.now()` (a live timestamp), so
+// anything observed TODAY read "1 day ago" the moment more than 12 hours
+// had elapsed since UTC midnight - which is any afternoon in US Central,
+// i.e. nearly all business hours. Surfaced by the new "they don't refer"
+// summary line (capacitySummary below), which calls this immediately after
+// an observation is recorded and made the wrong answer impossible to miss.
+// Fixed the same way schedulingEngine.js/conflictDetection.js's own
+// daysSince() does it: diff two calendar dates (both at UTC midnight), not
+// a calendar date against a precise instant. Also fixes the pre-existing
+// "Last confirmed N months ago" staleness line below, which had the same bug.
 function relativeAge(dateStr) {
   const [y, m, d] = dateStr.split('-').map(Number);
   const then = Date.UTC(y, m - 1, d);
-  const now = Date.now();
+  const [ty, tm, td] = today().split('-').map(Number);
+  const now = Date.UTC(ty, tm - 1, td);
   const days = Math.max(0, Math.round((now - then) / 86400000));
   if (days === 0) return 'today';
   if (days < 30) return `${days} day${days === 1 ? '' : 's'} ago`;
@@ -43,8 +56,8 @@ function relativeAge(dateStr) {
 
 // The one-line explanation of WHERE the effective number came from - the
 // spec's own worked example ("They reported 4/month; we've received
-// 9/month. Using 9.") is the 'measured' case; the other three sources each
-// get their own equally plain-language line.
+// 9/month. Using 9.") is the 'measured' case; the other sources each get
+// their own equally plain-language line.
 function sourceExplanation(capacity) {
   const { levelSource, declared, measuredFloor, effectiveMonthly } = capacity;
   if (levelSource === 'measured') {
@@ -54,6 +67,15 @@ function sourceExplanation(capacity) {
   }
   if (levelSource === 'declared') {
     return 'Reported at pre-qual.'; // the count itself already shows on the chip line (~N/month)
+  }
+  // Rated on the capacity screen but never pre-qualified. levelSource is
+  // 'human_seed', NOT 'category_seed' - the number is the rep's own rating,
+  // and the category is never consulted once a seed exists (see capacity.js's
+  // computeCapacityPure: the seed short-circuits categorySeedLevel). Without
+  // this branch it fell through to the 'estimated from category' line below,
+  // which was a plain misattribution.
+  if (levelSource === 'human_seed') {
+    return 'Never pre-qualified - estimated from your capacity rating.';
   }
   if (levelSource === 'category_seed') {
     return 'Never pre-qualified - estimated from category.';
@@ -68,8 +90,25 @@ function sourceExplanation(capacity) {
 // old layout could show "Never pre-qualified - estimated from category."
 // AND a separate "Never pre-qualified." line for the same place - this
 // replaces both with one sentence per case).
-function capacitySummary(capacity) {
-  const { confidence, declared, isOverridden, override } = capacity;
+//
+// `focus` is the place's focus-list entry, if any (focus-lists-spec.md §3.3):
+// a focus place that said it doesn't refer stays in the route planner,
+// because the rep chose it, so "out of the route planner" would be false.
+function capacitySummary(capacity, focus = null) {
+  const { confidence, declared, isOverridden, override, qualified } = capacity;
+  // Qualification leads, because it is a bigger fact than the rate: a
+  // disqualified place is out of the route planner entirely, and explaining
+  // where its ~0/month came from would bury that under an irrelevance.
+  if (qualified === false) {
+    const asked = declared && declared.refersToHomecare === false && confidence === 'fresh';
+    if (focus) {
+      const said = asked ? 'They told us they don\'t refer to homecare' : 'Rated as never referring to homecare';
+      return `${said}, but it is on ${possessive(focus.user_name)} focus list, so the route planner still proposes it. Remove it from the list to take it out.`;
+    }
+    return asked
+      ? `They told us they don't refer to homecare${declared.observedAt ? ` (${relativeAge(declared.observedAt)})` : ''}. We'll ask again a year on.`
+      : "Rated as never referring to homecare - out of the route planner. Re-rate this place to put it back in.";
+  }
   if (isOverridden) return `Manually set${override.reason ? ` - ${override.reason}` : ''}`;
   const base = sourceExplanation(capacity) || 'Never pre-qualified - estimated from category.';
   if (confidence === 'stale' && declared) {
@@ -82,7 +121,7 @@ function ObservationRow({ obs, onDelete, deleting }) {
   return (
     <div className="observation-row tiny" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
       <span>
-        <strong>{obs.monthly_referrals}/month</strong> · {formatDate(obs.observed_at)}
+        <strong>{obs.refers_to_homecare === false ? "Doesn't refer to homecare" : `${obs.monthly_referrals}/month`}</strong> · {formatDate(obs.observed_at)}
         {obs.person_name ? ` · ${obs.person_name}` : ''}
       </span>
       <span className="tag-list" style={{ flex: 'unset', alignItems: 'center' }}>
@@ -112,7 +151,6 @@ export function PlaceCapacity({
   addingObservation,
   setAddingObservation,
   onEditingOverrideChange,
-  onMarkDoNotVisit,
   onDeleteObservation,
   deletingObservationId,
 }) {
@@ -120,7 +158,6 @@ export function PlaceCapacity({
   const [overrideDraft, setOverrideDraft] = useState('');
   const [overrideReasonDraft, setOverrideReasonDraft] = useState('');
   const [observationDraft, setObservationDraft] = useState('');
-  const [dnvDismissed, setDnvDismissed] = useState(false);
 
   // The trigger button now lives in PlaceDetail.jsx's card-head, so this
   // component only ever sees addingObservation flip to true - reset the
@@ -152,8 +189,15 @@ export function PlaceCapacity({
     if (ok !== false) setEditingOverride(false);
   }
 
-  async function commitObservation() {
-    const ok = await onAddObservation(observationDraft);
+  // `refersToHomecare === false` is the "they don't refer to homecare" answer,
+  // which needs no number - hence the separate button beside Save rather than
+  // a value typed into the same box. Without this, the only ways to record a
+  // disqualifying answer would be to log a whole visit or to use the rating
+  // screen's `Never`, and the latter is a SEED: permanent, with no annual
+  // re-ask. A phone call that settles the question deserves the real,
+  // self-expiring observation.
+  async function commitObservation(refersToHomecare = null) {
+    const ok = await onAddObservation(observationDraft, refersToHomecare);
     if (ok !== false) {
       setAddingObservation(false);
       setObservationDraft('');
@@ -181,7 +225,7 @@ export function PlaceCapacity({
             onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); startOverrideEdit(); } }}
             style={{ width: 'fit-content' }}
           >
-            <CapacityChip level={level} overridden={isOverridden} />
+            <CapacityChip level={level} overridden={isOverridden} notQualified={capacity.qualified === false} />
           </div>
         )}
         {effectiveMonthly != null && !editingOverride && <span className="tiny muted">~{effectiveMonthly}/month</span>}
@@ -219,7 +263,7 @@ export function PlaceCapacity({
           <div className="tiny muted">Computed: {CAPACITY_LABELS[computedLevel]}</div>
         </div>
       ) : (
-        <div className="tiny muted">{capacitySummary(capacity)}</div>
+        <div className="tiny muted">{capacitySummary(capacity, place?.focus)}</div>
       )}
 
       {!editingOverride && addingObservation && (
@@ -235,8 +279,17 @@ export function PlaceCapacity({
             onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitObservation(); } }}
             autoFocus
           />
-          <Button size="small" title="Record this pre-qualification answer" onClick={commitObservation} disabled={savingObservation || observationDraft === ''}>
+          <Button size="small" title="Record this pre-qualification answer" onClick={() => commitObservation()} disabled={savingObservation || observationDraft === ''}>
             {savingObservation ? 'Saving…' : 'Save'}
+          </Button>
+          <Button
+            size="small"
+            variant="secondary"
+            title="They don't refer to homecare at all. Takes this place out of the route planner; you can still plan a visit by hand, and we'll ask again in a year."
+            onClick={() => commitObservation(false)}
+            disabled={savingObservation}
+          >
+            Doesn&rsquo;t refer
           </Button>
           <Button variant="secondary" size="small" title="Discard without saving" onClick={() => setAddingObservation(false)} disabled={savingObservation}>
             Cancel
@@ -244,23 +297,20 @@ export function PlaceCapacity({
         </div>
       )}
 
-      {/* Dismissible, session-only (see the spec's own "a 0 today is a 0
-          under this DON" - the suggestion re-appears on next load rather
-          than remembering a permanent dismissal, since nothing about the
-          underlying number changed). */}
-      {effectiveMonthly === 0 && !isDoNotVisitActive(place) && !dnvDismissed && (
-        <div className="tiny" style={{ background: 'var(--mauve-tint-1)', color: 'var(--mauve)', padding: '6px 10px', borderRadius: 'var(--radius-sm)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-          <span>This place reports no winnable referrals. Mark as do-not-visit?</span>
-          <span className="tag-list" style={{ flex: 'unset' }}>
-            <Button size="small" variant="danger" title="Stop proposing this place in the route planner" onClick={onMarkDoNotVisit}>
-              Mark
-            </Button>
-            <Button size="small" variant="secondary" title="Dismiss for now" onClick={() => setDnvDismissed(true)}>
-              Dismiss
-            </Button>
-          </span>
-        </div>
-      )}
+      {/* THE ZERO-CAPACITY DO-NOT-VISIT SUGGESTION WAS REMOVED 2026-09-02.
+          It fired on `effectiveMonthly === 0` and offered to mark the place
+          do-not-visit. That was defensible when 0 was the bottom of a 0-15
+          scale and meant "reports no winnable referrals" - but under the
+          retuned scale (config/scheduling.js) 0 is the LOW tier: "refers, but
+          less than once a month," which is the elder law firm sending four
+          cases a year. Those are precisely the places the narrowing strategy
+          means to keep, so the prompt had inverted into an offer to delete
+          the long tail one place at a time.
+          The question it was reaching for - "does this place refer at all?" -
+          is now asked directly at pre-qualification and answered by
+          places.refers_to_homecare, which excludes from the generator only,
+          is reversible, and re-asks itself after a year. Nothing here needs
+          to guess it from a number any more. */}
 
       {observationsOldestFirst && observationsOldestFirst.length > 0 && (
         <div className="stack" style={{ gap: 4, marginTop: 'auto', paddingTop: 8 }}>

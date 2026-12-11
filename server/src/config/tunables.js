@@ -53,7 +53,7 @@ const SECTIONS = [
     title: 'Visit Cadence',
     icon: '🔁',
     blurb:
-      'How often a place should be visited, and when the planner is allowed to override that. This is the core of the route planner: every place is scored on how far past its target cadence it has drifted, and the ones that have drifted furthest get proposed first.',
+      'How often each place should be visited. This is the core of the route planner: every place has a cadence from this table and a next-due date counted from its last visit (or from the day it entered the book, if nobody has been yet). A day is built from what is due - shortest cadence first, then most overdue - and topped up with whatever nearby is closest to coming due. The cadence is also the name a place wears in the app: Weekly, Every 3 weeks, Monthly, Quarterly. A place on a rep\'s focus list does not use this table: it runs on the cadence the rep picked for it (see Focus Lists below), and this table applies again the moment it leaves the list.',
     groups: [
       {
         id: 'cadence-table',
@@ -80,16 +80,12 @@ const SECTIONS = [
       {
         id: 'cadence-guardrails',
         title: 'Guardrails',
-        blurb: 'Two hard limits that sit on top of the cadence table: one stops the planner visiting somewhere too soon, the other lets genuinely neglected places jump the queue.',
+        blurb: 'One hard limit that sits on top of the cadence table: it stops the planner visiting somewhere too soon.',
         fields: [
           { key: 'scheduling.HARD_FLOOR_DAYS', label: 'Minimum days between visits', unit: 'days', type: 'integer', min: 0, max: 90,
-            help: 'A place visited within this many days is never proposed again, no matter how high it scores. It is also what triggers the "you were just here" warning when you plan or log a visit by hand.',
+            help: 'A place visited within this many days is never proposed again, no matter how overdue it reads. It is also what triggers the "you were just here" warning when you plan or log a visit by hand.',
             raise: 'Fewer repeat visits to the same place, and more warnings when you plan one manually.',
             lower: 'The planner is free to send you back sooner. Set to 0 to remove the floor entirely.' },
-          { key: 'scheduling.NEGLECT_MULTIPLIER', label: 'Overdue rescue multiplier', unit: 'x cadence', type: 'number', min: 1, max: 10, step: 0.1,
-            help: 'How far past its own target cadence a place has to drift before it is treated as endangered and jumps ahead of everything except commitments. At 2, a place with a 21-day cadence gets rescued once it hits 42 days since the last visit.',
-            raise: 'The rescue tier fires later and less often, so the planner sticks closer to plain cadence order.',
-            lower: 'More places get flagged as endangered, and the planner spends more of each day on rescues than on new opportunity.' },
         ],
       },
       {
@@ -112,14 +108,46 @@ const SECTIONS = [
         ],
       },
       {
-        id: 'cadence-exploration',
-        title: 'Exploration Starvation Guard',
-        blurb: 'Places that have never been pre-qualified sit in their own tier, ordered by best guess at their potential. This stops the least promising of them waiting forever.',
+        id: 'cadence-zone',
+        title: 'Choosing the Day\'s Area',
+        blurb: 'When no promise is due, a day goes to the part of town with the most due work in it. Each due place counts for this number divided by its cadence, so a due Weekly place weighs about thirteen times a due Quarterly one. The rep\'s own due focus places are counted first and on their own: any area holding one beats every area holding none, and the shared pool only decides between areas once that is settled. The Somewhere Else control on a proposed day still overrides the pick.',
         fields: [
-          { key: 'scheduling.EXPLORATION_AGING_DAYS', label: 'Exploration ageing period', unit: 'days', type: 'integer', min: 1, max: 3650,
-            help: 'Every time a never-pre-qualified place waits this long, it climbs one rank inside the exploration tier. Eventually even a low-guess place reaches the top on wait time alone.',
-            raise: 'Unpromising places wait much longer before the planner gets to them.',
-            lower: 'The exploration tier churns faster and low-guess places surface sooner.' },
+          { key: 'scheduling.ZONE_WEIGHT_BASE', label: 'Area weight base', unit: 'points', type: 'integer', min: 1, max: 3650,
+            help: 'A due place is worth this many points divided by its cadence in days. At 90: a due Weekly place scores 12.9, Every 3 weeks scores 4.3, Quarterly scores 1. Only the ratio between cadences matters, so this rarely needs touching.',
+            raise: 'No change to which area wins - every place scales together.',
+            lower: 'No change to which area wins - every place scales together.' },
+        ],
+      },
+    ],
+  },
+
+  // ------------------------------------------------------------ focus lists
+  // focus-lists-spec.md §4. FOCUS_CADENCE_CHOICES (7/14/21/30) is a code
+  // constant, not a field here: the default has to be one of the choices a
+  // rep can pick, so it is a select over exactly those.
+  {
+    id: 'focus',
+    title: 'Focus Lists',
+    icon: '🎯',
+    blurb:
+      'Each rep keeps a short list of the places they are betting on right now. A rep\'s due focus places come first on their route, ahead of everything except a promise that has come due; leftover time goes to the shared pool, ranked by the cadence table above. The planner never proposes another rep\'s focus places, though anyone can still plan or log a visit there by hand.',
+    groups: [
+      {
+        id: 'focus-lists',
+        title: 'Lists',
+        fields: [
+          { key: 'scheduling.FOCUS_DEFAULT_CADENCE_DAYS', label: 'Default cadence for a new focus place', type: 'select',
+            options: [
+              { value: 7, label: 'Weekly' },
+              { value: 14, label: 'Every 2 weeks' },
+              { value: 21, label: 'Every 3 weeks' },
+              { value: 30, label: 'Monthly' },
+            ],
+            help: 'The cadence a place runs on when it goes on a focus list and the rep has not picked one. A rep can change any one place by hand; this only covers the places left on the default, and changing it moves all of those at once. A focus cadence is exact: no fatigue stretch and no private-pay lift.' },
+          { key: 'scheduling.FOCUS_LIST_TARGET', label: 'Places per list', unit: 'places', type: 'integer', min: 1, max: 50,
+            help: 'A soft limit. A list above it is shown in the warning colour with its count against this number, but nothing stops a rep adding more. At the default of 10 on a weekly cadence, a list asks for about 10 visits a week.',
+            raise: 'Longer lists pass without the warning. Each extra Weekly place is another visit a week.',
+            lower: 'The warning shows sooner, nudging reps to keep their lists short.' },
         ],
       },
     ],
@@ -136,14 +164,14 @@ const SECTIONS = [
       {
         id: 'capacity-thresholds',
         title: 'Level Thresholds',
-        blurb: 'Where the cut lines sit on the single monthly-referral scale that every category shares. Per-category thresholds were deliberately rejected: a place that can send 20 a month is high capacity whether it is a hospital or a law firm.',
+        blurb: 'Where the cut lines sit on the single monthly-referral scale that every category shares. Per-category thresholds were deliberately rejected: a place that can send 20 a month is high capacity whether it is a hospital or a law firm. Retuned 2026-09-02 to 1 and 4 - the old 4/11 pair put high capacity out of reach of anything in homecare at this size, so the top cadence row never applied to anybody.',
         fields: [
           { key: 'scheduling.CAPACITY_THRESHOLDS.MEDIUM_MIN', label: 'Medium starts at', unit: 'referrals/mo', type: 'integer', min: 1, max: 1000,
-            help: 'Monthly referral throughput at or above which a place counts as medium capacity. Anything below this is low.',
+            help: 'Monthly referral throughput at or above which a place counts as medium capacity. Below this is low, which now means "refers, but less than once a month" - the elder law firm or church that sends a few a year. A place that does not refer to homecare AT ALL is not low capacity; it is unqualified, which is a separate answer and takes it out of the route planner entirely.',
             raise: 'Fewer places qualify as medium, so more of the book reads low and gets visited less often.',
             lower: 'More places qualify as medium and the planner treats more of the book as worth regular contact.' },
           { key: 'scheduling.CAPACITY_THRESHOLDS.HIGH_MIN', label: 'High starts at', unit: 'referrals/mo', type: 'integer', min: 1, max: 1000,
-            help: 'Monthly referral throughput at or above which a place counts as high capacity. Must be greater than the medium threshold.',
+            help: 'Monthly referral throughput at or above which a place counts as high capacity - the places worth targeting hard and building fast. Must be greater than the medium threshold.',
             raise: 'High capacity becomes rarer and the top cadence rows apply to fewer places.',
             lower: 'More places land in high capacity, which is the most visit-hungry row of the cadence table.' },
         ],
@@ -155,22 +183,18 @@ const SECTIONS = [
         // category name when no rating exists either.
         id: 'capacity-rating',
         title: 'Rating Choices',
-        blurb: 'The four options the "Rate capacity" screen offers, in referrals per month. A rating is your own estimate standing in for a real pre-qualification answer until you get one - it sets the place\'s level, but never marks it as known, so a rated place still shows up for pre-qualification. The moment a place actually tells you its number, that answer replaces your rating outright. Keep each value at least 2 away from a threshold above, or nudging a threshold will silently re-level everything you rated.',
+        blurb: 'The rate behind each option on the "Rate capacity" screen, in referrals per month. A rating is your own estimate standing in for a real pre-qualification answer until you get one - it sets the place\'s level, but never marks it as known, so a rated place still shows up for pre-qualification. The moment a place actually tells you its number, that answer replaces your rating outright. The screen offers a fourth choice, "Never", which is not a rate and has no setting here: it records that the place does not refer to homecare at all, and takes it out of the route planner.',
         fields: [
-          { key: 'scheduling.CAPACITY_SEED_VALUES.major', label: 'Major source', unit: 'referrals/mo', type: 'integer', min: 1, max: 1000,
+          { key: 'scheduling.CAPACITY_SEED_VALUES.major', label: 'Major source', unit: 'referrals/mo', type: 'integer', min: 0, max: 1000,
             help: 'Your biggest referral sources - the handful of places you would protect above all others.',
             raise: 'Nothing changes unless it crosses a threshold, at which point every place you rated this way jumps a level.',
             lower: 'Same in reverse. This number only matters relative to the level thresholds above.' },
-          { key: 'scheduling.CAPACITY_SEED_VALUES.strong', label: 'Strong source', unit: 'referrals/mo', type: 'integer', min: 1, max: 1000,
-            help: 'Places that send real, regular business without being your very top accounts.',
+          { key: 'scheduling.CAPACITY_SEED_VALUES.average', label: 'Average source', unit: 'referrals/mo', type: 'integer', min: 0, max: 1000,
+            help: 'Places that send business on a regular but unremarkable basis. Worth visiting; not worth building the week around.',
             raise: 'Nothing changes unless it crosses a threshold, at which point every place you rated this way jumps a level.',
             lower: 'Same in reverse. This number only matters relative to the level thresholds above.' },
-          { key: 'scheduling.CAPACITY_SEED_VALUES.steady', label: 'Steady source', unit: 'referrals/mo', type: 'integer', min: 1, max: 1000,
-            help: 'Places good for business on a predictable but modest basis.',
-            raise: 'Nothing changes unless it crosses a threshold, at which point every place you rated this way jumps a level.',
-            lower: 'Same in reverse. This number only matters relative to the level thresholds above.' },
-          { key: 'scheduling.CAPACITY_SEED_VALUES.occasional', label: 'Occasional source', unit: 'referrals/mo', type: 'integer', min: 1, max: 1000,
-            help: 'Places that send something once in a while, or that you have no reason to expect much from yet.',
+          { key: 'scheduling.CAPACITY_SEED_VALUES.occasional', label: 'Occasional source', unit: 'referrals/mo', type: 'integer', min: 0, max: 1000,
+            help: 'Places that refer genuinely but less than once a month - a few a year. Shipped as 0, which is what "less than one a month" rounds to on a whole-number scale; that is why it reads as 0 rather than as a mistake.',
             raise: 'Nothing changes unless it crosses a threshold, at which point every place you rated this way jumps a level.',
             lower: 'Same in reverse. This number only matters relative to the level thresholds above.' },
         ],
@@ -501,6 +525,23 @@ const SECTIONS = [
     blurb: 'How referral activity is summarised on people and places. Everything here is derived live from the referral records; nothing is stored or needs upkeep.',
     groups: [
       {
+        id: 'ref-payer-mix',
+        title: 'Payer Mix',
+        blurb: 'Referrals carry a payer source: private pay, VA, or Medicaid waiver. A place whose referrals over the last year are mostly private pay is visited on a shorter cadence - one capacity row up. Capacity itself stays a plain count; quality changes how often you go, not what the place is said to send.',
+        fields: [
+          { key: 'scheduling.PRIVATE_PAY_BUMP_SHARE', label: 'Private-pay share for the cadence lift', unit: 'share', type: 'number', min: 0, max: 1, step: 0.05,
+            help: 'The share of a place\'s classified referrals over the trailing year that must be private pay for it to move up a capacity row in the planner. At 0.5, a place sending 3 private-pay and 2 waiver referrals qualifies; 2 and 3 does not. Needs at least the "Minimum referrals" count from the Capacity section before it applies at all.',
+            raise: 'Fewer places earn the lift; only the strongly private-pay ones move up.',
+            lower: 'More places earn the lift. At 0 every place with enough classified referrals moves up a row.' },
+          { key: 'referrals.CLASS_WEIGHT.private_pay', label: 'Private pay weight', unit: 'x', type: 'number', min: 0, max: 5, step: 0.05,
+            help: 'What a private-pay referral is worth in the Top Referrers ordering and the "value" figure. The other two are relative to this one, so leaving it at 1 keeps the numbers readable.' },
+          { key: 'referrals.CLASS_WEIGHT.va', label: 'VA weight', unit: 'x', type: 'number', min: 0, max: 5, step: 0.05,
+            help: 'What a VA referral is worth relative to private pay.' },
+          { key: 'referrals.CLASS_WEIGHT.medicaid_waiver', label: 'Medicaid waiver weight', unit: 'x', type: 'number', min: 0, max: 5, step: 0.05,
+            help: 'What a Medicaid waiver referral is worth relative to private pay.' },
+        ],
+      },
+      {
         id: 'ref-window',
         title: 'Recent Activity Window',
         fields: [
@@ -519,8 +560,18 @@ const SECTIONS = [
     title: 'Dashboard',
     icon: '📊',
     blurb:
-      'How much of each list the five dashboard cards show. Nothing here changes what the planner does or how anything is scored - these only decide how much fits on the screen at once.',
+      'How much of each list the dashboard cards show. Nothing here changes what the planner does or how anything is scored - these only decide how much fits on the screen at once.',
     groups: [
+      {
+        id: 'dash-due-now',
+        title: 'Due Now',
+        blurb:
+          'The card that lists which places are due on their cadence today, across every rep - the pool is shared, so it is the same list for everyone. The counts by cadence are never capped; only the rows drawn are.',
+        fields: [
+          { key: 'dashboard.DUE_NOW_LIMIT', label: 'Most rows to list', unit: 'rows', type: 'integer', min: 1, max: 100,
+            help: 'How many due places the card lists, in the same order the route planner would propose them. The counts above the list always cover everything.' },
+        ],
+      },
       {
         id: 'dash-commitments',
         title: 'Commitments Due',

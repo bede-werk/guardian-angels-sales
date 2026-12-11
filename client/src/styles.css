@@ -251,17 +251,80 @@ label.field { display: block; font-size: 12px; color: var(--muted); margin-botto
    OutcomeChip) for which component renders which class below. */
 .badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-family: var(--font-sans); font-size: 11px; font-weight: 700; white-space: nowrap; }
 /* The rep's own capacity rating - CapacityRatingChip, shown only where the
-   rating itself is the subject (the rating screen, the place form). Four
+   rating itself is the subject (the rating screen, the place form). Three
    steps down the same blue->grey ramp the old tier badges used, since it's
-   the same judgment this replaced. Read-only lists show .cap-* instead. */
+   the same judgment this replaced. Read-only lists show .cap-* instead.
+   Renamed from major/strong/steady/occasional 2026-09-02. */
 .badge.rate-major { background: var(--blue-tint-1); color: var(--blue-dark); }
-.badge.rate-strong { background: var(--teal-tint-1); color: var(--teal-dark); }
-.badge.rate-steady { background: var(--grey-tint-1); color: var(--grey-dark); }
+.badge.rate-average { background: var(--teal-tint-1); color: var(--teal-dark); }
 .badge.rate-occasional { background: var(--grey-tint-1); color: var(--muted); }
+/* `never` is deliberately NOT the last step of that ramp. It is not the
+   bottom of the capacity scale - it is off the scale entirely, the one rating
+   that takes a place out of the route planner - so it gets the struck-through
+   treatment rather than a paler grey that would read as "slightly less than
+   occasional." */
+.badge.rate-never {
+  background: var(--grey-tint-2);
+  color: var(--muted);
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+}
 /* All-star (places.is_all_star) - mauve, the app's "pay attention" colour.
    Distinct from the cap-* family on purpose: it is not a capacity level, it
-   is the flag that overrides one. */
+   is a hand-set label that sits beside one. */
 .badge.all-star { background: var(--mauve-tint-1); color: var(--mauve); }
+/* PlaceDetail's header toggle (focus-lists-spec.md §7): the chip is the
+   switch. Unset, it is a faint outline so it reads as available, not as a
+   fact about the place. */
+button.badge { border: none; cursor: pointer; }
+button.badge:disabled { opacity: 0.6; cursor: wait; }
+.badge.all-star-off { background: #fff; color: var(--muted); box-shadow: inset 0 0 0 1px var(--grey-tint-2); }
+.badge.all-star-off:hover { color: var(--mauve); box-shadow: inset 0 0 0 1px var(--mauve-tint-2); }
+
+/* Rotation band (DueChip) - which band of the rotation put a stop on the day.
+   Promise shares the commitment badge's blue; Due is the teal every good
+   state uses; Nearby (fill) is neutral. */
+.badge.due-promise { background: var(--blue-tint-3); color: var(--blue-dark); }
+.badge.due-due { background: var(--teal-tint-2); color: var(--teal-dark); }
+/* Focus (focus-lists-spec.md §7): a due place on this rep's own focus list.
+   Due's teal, turned up to solid - the same reason to go, with "it's yours"
+   on top. Comes before Due in the band order, so it is the louder of the two. */
+.badge.due-focus { background: var(--teal); color: #fff; }
+/* Whose focus list a place is on (FocusChip) - a teal outline, kin to the
+   Focus band without being mistaken for it. */
+.badge.focus-owner { background: #fff; color: var(--teal-dark); box-shadow: inset 0 0 0 1px var(--teal-tint-6); }
+/* Focus-list warnings: over the target, said they don't refer, and the
+   "On Lisa's focus list" notice on another rep's place. Mauve, like every
+   other pay-attention line; never a banner, because none of them blocks. */
+.focus-warn { color: var(--mauve); }
+.focus-flag { font-size: 12px; color: var(--mauve); margin-top: 1px; }
+.focus-flag button { background: none; border: none; padding: 0; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
+.focus-owner-notice { color: var(--mauve); background: var(--mauve-tint-1); padding: 2px 8px; border-radius: var(--radius-sm); display: inline-block; align-self: flex-start; font-weight: 600; font-size: 12px; }
+.focus-row { padding: 8px 0; border-bottom: 1px solid var(--border); display: flex; gap: 10px; align-items: flex-start; }
+.focus-row:last-child { border-bottom: none; }
+.focus-row .main { flex: 1; min-width: 0; }
+.focus-row .actions { display: flex; align-items: center; gap: 4px; flex: none; }
+.badge.due-fill { background: var(--grey-tint-1); color: var(--muted); }
+
+/* Payer mix bar (ui/PayerMix.jsx) - private pay is the value end of the
+   scale and takes the strongest colour, waiver the faintest. */
+.payer-mix { margin-top: 4px; }
+.payer-mix.compact .payer-bar { height: 4px; }
+.payer-bar { display: flex; height: 6px; border-radius: 999px; overflow: hidden; background: var(--grey-tint-1); }
+.payer-bar span { display: block; height: 100%; }
+.payer-bar .payer-private { background: var(--teal); }
+.payer-bar .payer-va { background: var(--blue-tint-6); }
+.payer-bar .payer-waiver { background: var(--grey-tint-3); }
+.payer-counts { margin-top: 2px; }
+
+/* The why and what lines under a proposed stop / a Due Now row. */
+.rotation-why { font-size: 12px; color: var(--grey-dark); margin-top: 3px; }
+/* Due Now rows carry three lines each (name+chips, why, what), so they need
+   real separation - without it the list reads as one wall of text. */
+.dash-due-list li { padding: 8px 0; border-bottom: 1px solid var(--border); }
+.dash-due-list li:last-child { border-bottom: none; }
+.rotation-what { font-size: 12px; color: var(--blue-dark); margin-top: 1px; }
+.rotation-what::before { content: '→ '; color: var(--muted); }
 /* A place holding a rating that matches no current choice, because the
    Settings values were retuned after it was rated - see capacityRatingKey. */
 .badge.rate-unknown { background: var(--mauve-tint-1); color: var(--mauve); }

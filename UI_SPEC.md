@@ -101,12 +101,14 @@ audit and is worth getting right per-case rather than by rote.
 
 ## Status/level chips (colored pill labels)
 
-Audited 2026-08-22 when the Visits tab needed a fourth family. All four live in
+Audited 2026-08-22 when the Visits tab needed a fourth family; a sixth
+(`DueChip`) arrived with the rotation on 2026-09-04, and `FocusChip` with
+focus lists on 2026-12-10. All of them live in
 `client/src/components/ui/Chip.jsx` and share one visual language: a `.badge`
 base class plus a `-{value}` suffix picking the color, always three tints per
 family (best/neutral/worst, or a direct semantic mapping for statuses).
 
-### The four families
+### The families
 
 - **`OutcomeChip`** (`.badge.o-*`) - a visit's outcome (substantive /
   introduced_new / brief / materials_only / unavailable / declined).
@@ -114,7 +116,41 @@ family (best/neutral/worst, or a direct semantic mapping for statuses).
   (strong/medium/weak -> teal/blue/grey).
 - **`CapacityChip`** (`.badge.cap-*`) - computed capacity level (high/medium/low
   -> the same teal/blue/grey scale as relationship, a different axis but the
-  same "which tier is this" visual language).
+  same "which tier is this" visual language). Takes a `notQualified` prop
+  (2026-09-02) which REPLACES the level with a struck-through `Not qualified`
+  rather than sitting beside it: a disqualified place still resolves to a
+  level underneath, and showing "Low" would file it with the 221 other
+  low-capacity places and hide the only thing that distinguishes it - that
+  it is out of the route planner. One chip, one answer.
+- **`CapacityRatingChip`** (`.badge.rate-*`) - the rep's own rating
+  (major/average/occasional/never), shown only where the rating itself is the
+  subject: the rating screen and the place form. `rate-never` is deliberately
+  NOT the last step of the blue->grey ramp the other three sit on - it is off
+  the scale, not the bottom of it - so it gets a struck-through grey instead
+  of a paler tint that would read as "slightly less than occasional".
+- **`DueChip`** (`.badge.due-*`), added 2026-09-04 - which band of the rotation
+  put a stop where it is (promise / due / fill, rendered "Promise" / "Due" /
+  "Nearby"). Its own family rather than a reuse: the value set answers "why
+  is this here", which no existing family asks. Promise borrows the
+  commitment badge's blue so the two read as one idea, due takes the "good"
+  teal, and nearby is the neutral grey - a fill stop is not a lesser stop,
+  just a different reason. A fourth value, **`focus`** ("Focus"), arrived
+  with focus lists on 2026-12-10 (`focus-lists-spec.md` §7): a due place on
+  this rep's own focus list. Solid teal with white text - Due's hue turned
+  up, because it is the same reason to go plus "it's yours", and it ranks
+  ahead of Due.
+- **`FocusChip`** (`.badge.focus-owner`), added 2026-12-10 - whose focus list
+  a place is on, `Focus · Nikki`, on Places rows. Its own family rather than
+  a DueChip value: a directory row is not a proposal, and "whose list" is a
+  different question from "why is it on today's route". A teal outline (white
+  fill, teal text, teal-tint ring) so it reads as kin to the solid Focus band
+  without being mistaken for it.
+- **`AllStarChip`** (`.badge.all-star`, mauve) - the display-only "one of our
+  prized places" flag. On PlaceDetail's header the chip itself is the toggle
+  (a `<button class="badge">`): lit when set, a faint grey outline
+  (`.badge.all-star-off`) when not. Elsewhere a bare ⭐ beside a name stands
+  in for it where a full chip would crowd the row (stops, suggestions, the
+  dashboard's lists).
 - **`StatusChip`** (`.badge.st-*`), new - a visit's status (planned/completed/
   skipped/snoozed). Completed reuses the "good" teal; planned reuses the
   neutral blue; skipped is grey (a passive lapse, not a verdict - see
@@ -189,3 +225,29 @@ only a name or only a date, leave it bare rather than bolting on a noun.
 Sentence-case prose that happens to sit near a heading (`.settings-section-blurb`,
 `.meta`, `.tiny`, tooltips, `EmptyState` messages) is not a title and is not
 covered by any of this.
+
+
+---
+
+## Rotation lines (why / what)
+
+Added 2026-09-04 with the rotation (`rotation-spec.md` §3.9). Two lines that
+sit under a place's name wherever the app proposes it - the Route Planner's
+stop rows and suggestions, the dashboard's Due Now card:
+
+- **`.rotation-why`** - grey, 12px. Why this place is in front of you:
+  `Due · Weekly · never visited`, `Nearby · Quarterly · due in 30 days`,
+  `Promised · Sep 2`.
+- **`.rotation-what`** - blue, 12px, prefixed with a `→`. What to do there:
+  `Pre-qualify: do they refer to homecare, and about how often?`,
+  `Find the decision maker and get a name`.
+
+Both come from `client/src/rotation.js` - `whyLine()` and `whatLine()` - and
+nowhere else. The copy tables live in that one module precisely so the three
+surfaces cannot drift; a new surface that shows a proposed place imports them
+rather than writing its own phrasing.
+
+**Language rule:** "Due", never "Overdue by 40 days", for rotation stops. A
+place being past its cadence is a scheduling fact, not a failing, and the
+app has no targets to miss. Promises are the one exception and keep their
+overdue-ness, because a promise is a thing a human said to another human.
