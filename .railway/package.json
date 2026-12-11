@@ -1,0 +1,8 @@
+{
+  "name": "guardian-angels-sales-railway-config",
+  "private": true,
+  "description": "Railway Infrastructure as Code for this repo. Only the Railway CLI reads this folder (railway config plan / apply); deploys never do.",
+  "devDependencies": {
+    "railway": "^3.22.0"
+  }
+}

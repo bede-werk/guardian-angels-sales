@@ -73,8 +73,26 @@ If it fails partway, the whole load rolls back — fix and re-run, no cleanup ne
    you visit — generate it on the **app** service, never on Postgres (a database
    has no web page — that was a confusing dead end last time).
 
-`railway.json` already pins the builder (nixpacks), build command, start command,
-and healthcheck (`/api/health`), so there's nothing else to configure.
+`.railway/railway.ts` already pins the builder (nixpacks), build command, start
+command, healthcheck (`/api/health`) and restart policy, so there's nothing else
+to configure. It replaced `railway.json` on 2026-12-11 (Railway deprecated that
+format and stops reading it). **Railway does not read `.railway/` on deploy** -
+settings in it take effect only when you run, from the repo root:
+
+```bash
+cd .railway && npm install && cd ..   # once: the SDK the file imports
+railway config plan                    # preview; reads Railway, changes nothing
+railway config apply                   # apply exactly what the plan showed
+```
+
+Read the plan first, every time. The file owns the app service's variables and
+its GitHub source: a variable that is not listed in it (as `preserve()`) gets
+**deleted** by apply, and leaving out `source` disconnects auto-deploys. The
+first plan, before those were added, wanted to delete `DATABASE_URL`. Add any
+new variable to the file as well as the dashboard. The Postgres service is not
+in the file and apply never touches it. Applying a change redeploys the app.
+A plan that keeps showing `deploy.restartPolicyType (null -> "ON_FAILURE")`
+after an apply is harmless: see the comment in the file.
 `nixpacks.toml` is comments only — it used to add `osrm-backend` but that broke
 the build; see "Known gap" below.
 

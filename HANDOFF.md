@@ -536,7 +536,7 @@ guardian-angels-sales/
 ├── dev.sh                            # starts backend + frontend together (handles nvm PATH)
 ├── package.json                      # root: build/start scripts for cloud deploy
 ├── Procfile                          # web: npm start
-├── railway.json                      # pins builder=NIXPACKS, build/start commands
+├── .railway/railway.ts               # Railway settings (builder, build/start, healthcheck); replaced railway.json 2026-12-11 - see DEPLOY.md
 ├── README.md
 ├── HANDOFF.md                        # (this file)
 ├── SETTINGS_PAGE.md                  # the tunable-constants Settings page, in full (see §21)
